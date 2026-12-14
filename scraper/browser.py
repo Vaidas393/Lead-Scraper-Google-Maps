@@ -2,8 +2,9 @@
 
 import logging
 import random
+import re
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright, expect
 from playwright_stealth import Stealth
 
 from config import settings
@@ -92,7 +93,11 @@ class BrowserManager:
         )
         if "consent.google.com" in self._page.url:
             await self._page.get_by_role("button", name="Reject all", exact=True).click()
-            await self._page.wait_for_url("https://www.google.com/maps**", wait_until="commit")
+            # The consent flow can replace a pending navigation before Maps settles.
+            await expect(self._page).to_have_url(
+                re.compile(r"^https://www\.google\.com/maps(?:[/?]|$)"),
+                timeout=settings.NAV_TIMEOUT_MS,
+            )
 
         logger.info(
             f"New context: {viewport['width']}x{viewport['height']}, "
