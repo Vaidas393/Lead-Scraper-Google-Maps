@@ -1,8 +1,9 @@
 """Distinguish single-place responses from actual search failures."""
+from campaign_contacts import maps_contact_url
 from scraper.extract import extract_detail
 
 
-async def without_feed(page):
+async def without_feed(page, *, include_contacts=False):
     text = (await page.locator('body').inner_text(timeout=5000)).lower()
     if '/sorry/' in page.url or any(s in text for s in ('unusual traffic', 'verify you are human', 'before you continue to google')):
         raise RuntimeError('Maps access/consent page; query remains pending')
@@ -11,6 +12,15 @@ async def without_feed(page):
         if not detail.get('name'):
             raise RuntimeError('Single place did not expose a name')
         website = detail.get('websiteUrl') or ''
+        if include_contacts:
+            return [{
+                'name': detail['name'],
+                'website': website if website.startswith(('https://', 'http://')) else '',
+                'address': detail.get('address') or '',
+                'phone': detail.get('phone') or '',
+                'email': detail.get('email') or '',
+                'maps_url': maps_contact_url(page.url),
+            }]
         if website.startswith(('https://', 'http://')):
             return [{'name': detail['name'], 'website': website, 'address': detail.get('address') or ''}]
         return []  # Valid listing without a public website to crawl.

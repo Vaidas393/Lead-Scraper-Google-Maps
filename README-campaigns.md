@@ -28,7 +28,7 @@ sudo systemctl stop scotland-leads
 sudo systemctl start scotland-leads
 ```
 
-The service resumes saved queries, starts after reboot and retries failures after 120 seconds. It is capped at 5 GB memory and 160% CPU (1.6 cores). `systemctl stop` requests graceful completion of the current query; use that rather than killing Python. SIGTERM creates the country-specific STOP file, which the service clears on start. CSV files contain the same two columns as the Lithuanian exports. Emails have domain DNS validation, not mailbox delivery verification. Review the log for failures and cap completion. No private keys, contacts or progress databases belong in Git.
+The service resumes saved queries, starts after reboot and retries failures after 120 seconds. It is capped at 5 GB memory and 160% CPU (1.6 cores). `systemctl stop` requests graceful completion of the current query; use that rather than killing Python. SIGTERM creates the country-specific STOP file, which the service clears on start. Scotland CSV files contain business name and email. Emails have domain DNS validation, not mailbox delivery verification. Review the log for failures and cap completion. No private keys, contacts or progress databases belong in Git.
 
 ## Organized exports and recovery
 
@@ -36,6 +36,7 @@ The service resumes saved queries, starts after reboot and retries failures afte
 leads/
   lithuania/
     all_leads.csv
+    all_businesses.csv
     categories/
       kirpykla.csv
       ...
@@ -46,7 +47,7 @@ leads/
       ...
 ```
 
-`all_leads.csv` contains unique country emails. Each category CSV contains emails for that category; the same email can belong to several categories. Only categories with saved contacts are exported. Rebuild every CSV without starting a browser:
+`all_leads.csv` contains unique country emails. Each category CSV contains emails for that category; the same email can belong to several categories. Only categories with saved contacts are exported. The Lithuanian exports add phone, website status, URL, address and the Maps link. See [the Lithuanian campaign guide](README-local-leads.md) for field meanings and how old progress is refreshed. Rebuild every CSV without starting a browser:
 
 ```sh
 python fast_leads.py --country lithuania --export-only

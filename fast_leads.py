@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import argparse
-import csv
 import html
 import ipaddress
 import json
@@ -15,7 +14,8 @@ import sys
 import signal
 import socket
 import os
-from campaign_storage import CampaignLock, export_country
+from campaign_contacts import lithuanian_phone, maps_contact_url
+from campaign_storage import CampaignLock, export_country, init_business_contacts
 from campaign_schedule import scheduled_queries, campaign_deadline
 from campaign_recovery import without_feed, init_retries, defer_query, retry_ready
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -44,6 +44,9 @@ def parse_options():
     mode.add_argument("--test-limit", type=int, default=10)
     mode.add_argument("--pilot-specialties", type=int)
     mode.add_argument("--overnight", action="store_true")
+    parser.add_argument("--output-dir", type=Path, help="Override the country CSV directory")
+    parser.add_argument("--results-dir", type=Path, help="Use this directory for the country SQLite database")
+    parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
     parser.add_argument("--max-emails", type=int, default=300000)
@@ -53,6 +56,7 @@ def parse_options():
 
 options = parse_options()
 COUNTRY = options.country
+INCLUDE_CONTACTS = COUNTRY == "lithuania"
 if COUNTRY == "lithuania":
     PROFILE = {"country": "Lithuania", "gl": "lt", "locale": "lt-LT", "timezone": "Europe/Vilnius"}
     CITIES = json.loads((ROOT / "cities.json").read_text(encoding="utf-8-sig"))["cities"]
@@ -66,6 +70,10 @@ else:
     SPECIALTIES_FILE = ROOT / "campaigns" / "specialties-en.json"
     OUT_DIR = ROOT.parent / "leads" / COUNTRY
     RESULTS = ROOT / "results" / COUNTRY
+    STOP = RESULTS / "STOP"
+OUT_DIR = options.output_dir or OUT_DIR
+RESULTS = options.results_dir or RESULTS
+if options.results_dir:
     STOP = RESULTS / "STOP"
 SPECIALTIES = json.loads(SPECIALTIES_FILE.read_text(encoding="utf-8-sig"))["specialties"]
 PLAN = None
@@ -107,10 +115,12 @@ conn.execute("CREATE TABLE IF NOT EXISTS emails (email TEXT PRIMARY KEY, name TE
 conn.execute("CREATE TABLE IF NOT EXISTS email_categories (email TEXT, name TEXT, specialty TEXT, PRIMARY KEY(email,specialty))")
 conn.commit()
 init_retries(conn)
+if INCLUDE_CONTACTS:
+    init_business_contacts(conn, refresh=not options.export_only)
 
 site_sem = asyncio.Semaphore(max(1, options.site_concurrency))
 domain_locks: dict[str, asyncio.Lock] = {}
-domain_email_cache: dict[str, str | None] = {}
+website_contact_cache: dict[tuple[str, bool], tuple[str | None, str, str]] = {}
 robots_cache: dict[str, RobotFileParser | None] = {}
 mx_cache: dict[str, bool] = {}
 email_write_lock = asyncio.Lock()
@@ -135,7 +145,7 @@ def safe_candidates(raw: str):
         yield addr
 
 
-def records_from_state(state):
+def records_from_state(state, *, include_contacts=False):
     found = {}
     seen = set()
     seen_refs = []
@@ -163,8 +173,19 @@ def records_from_state(state):
             address = node[18]
             details = node[7] if isinstance(node[7], list) else []
             website = details[0] if details and isinstance(details[0], str) else ""
-            if name and website.startswith(("http://", "https://")):
-                found.setdefault(name + "|" + website, {"name": name, "website": website, "address": address})
+            if not website.startswith(("http://", "https://")):
+                website = ""
+            if name and (website or include_contacts):
+                item = {"name": name, "website": website, "address": address}
+                if include_contacts:
+                    phones = node[178] if len(node) > 178 and isinstance(node[178], list) else []
+                    item["phone"] = next((
+                        phone for fields in phones if isinstance(fields, list)
+                        for value in fields if isinstance(value, str)
+                        if (phone := lithuanian_phone(value))
+                    ), "")
+                    item["maps_url"] = maps_contact_url(node[10])
+                found.setdefault(business_id(item), item)
             return
         for child in node:
             walk(child)
@@ -220,10 +241,23 @@ async def robots_for(origin: str):
     return robots_cache[origin]
 
 
+def business_id(item):
+    if INCLUDE_CONTACTS:
+        return item.get("maps_url") or "|".join(
+            item.get(key, "").casefold() for key in ("name", "address", "website")
+        )
+    return item["name"].casefold() + "|" + item["website"].casefold()
+
+
 async def checked_crawl(item):
-    await asyncio.wait_for(crawl_business(item), timeout=120)
-    business_id = item["name"].casefold() + "|" + item["website"].casefold()
-    conn.execute("INSERT OR IGNORE INTO checked_business_categories(id,specialty) VALUES(?,?)", (business_id,item["specialty"]))
+    identity = business_id(item)
+    if INCLUDE_CONTACTS:
+        email = next(safe_candidates(item.get("email", "")), None)
+        if email:
+            await save_email(email, item["name"], item.get("maps_url", ""), item["specialty"], identity)
+    if item["website"]:
+        await asyncio.wait_for(crawl_business(item), timeout=120)
+    conn.execute("INSERT OR IGNORE INTO checked_business_categories(id,specialty) VALUES(?,?)", (identity,item["specialty"]))
     conn.commit()
 
 
@@ -233,66 +267,85 @@ async def crawl_business(item):
     host = (parsed.hostname or "").lower()
     if not host or parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
         return
-    domain_key = host.removeprefix("www.")
-    lock = domain_locks.setdefault(domain_key, asyncio.Lock())
+    needs_phone = INCLUDE_CONTACTS and not lithuanian_phone(item.get("phone"))
+    site_key = website if INCLUDE_CONTACTS else host.removeprefix("www.")
+    cache_key = (site_key, needs_phone)
+    lock = domain_locks.setdefault(site_key, asyncio.Lock())
     async with lock:
-        if domain_key in domain_email_cache:
-            email = domain_email_cache[domain_key]
-            if email:
-                await save_email(email, item["name"], item["website"], item["specialty"])
-            return
-        if not await public_host(host):
-            domain_email_cache[domain_key] = None
-            return
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        robots = await robots_for(origin)
-        paths = [website]
-        contact_paths = ("/kontaktai", "/apie-mus", "/contact", "/contact-us", "/about") if COUNTRY == "lithuania" else ("/contact", "/contact-us", "/about", "/about-us")
-        for page in contact_paths:
-            paths.append(urljoin(origin, page))
-        discovered = None
-        async with site_sem:
-            for url in paths:
-                if robots and not robots.can_fetch(USER_AGENT, url):
+        if cache_key not in website_contact_cache:
+            website_contact_cache[cache_key] = await website_contacts(website, host, parsed, needs_phone)
+        email, phone, source = website_contact_cache[cache_key]
+        identity = business_id(item) if INCLUDE_CONTACTS else None
+        if phone and identity:
+            conn.execute("UPDATE business_contacts SET phone=? WHERE id=? AND phone=''", (phone, identity))
+            conn.commit()
+        if email:
+            await save_email(email, item["name"], source, item["specialty"], identity)
+
+
+async def website_contacts(website, host, parsed, needs_phone):
+    if not await public_host(host):
+        return None, "", website
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    robots = await robots_for(origin)
+    paths = [website]
+    contact_paths = ("/kontaktai", "/apie-mus", "/contact", "/contact-us", "/about") if COUNTRY == "lithuania" else ("/contact", "/contact-us", "/about", "/about-us")
+    for page in contact_paths:
+        paths.append(urljoin(origin, page))
+    discovered = None
+    phone = ""
+    source = website
+    async with site_sem:
+        for url in paths:
+            if robots and not robots.can_fetch(USER_AGENT, url):
+                continue
+            try:
+                response = await http.get(url)
+                if response.status_code >= 400 or "html" not in response.headers.get("content-type", "").lower():
                     continue
-                try:
-                    response = await http.get(url)
-                    if response.status_code >= 400 or "html" not in response.headers.get("content-type", "").lower():
-                        continue
-                    page_host = (urlparse(str(response.url)).hostname or "").lower()
-                    if not await public_host(page_host):
-                        continue
-                    soup = BeautifulSoup(response.text[:1_000_000], "html.parser")
-                    for link in soup.select('a[href^="mailto:"]'):
-                        discovered = next(safe_candidates(link.get("href", "")), None)
-                        if discovered:
-                            break
-                    if not discovered:
-                        for node in soup(["script", "style", "noscript", "svg"]):
-                            node.decompose()
-                        discovered = next(safe_candidates(soup.get_text(" ", strip=True)), None)
+                page_host = (urlparse(str(response.url)).hostname or "").lower()
+                if not await public_host(page_host):
+                    continue
+                soup = BeautifulSoup(response.text[:1_000_000], "html.parser")
+                for node in soup(["script", "style", "noscript", "svg"]):
+                    node.decompose()
+                if needs_phone and not phone:
+                    phone = next((
+                        number for link in soup.select('a[href^="tel:" i]')
+                        if (number := lithuanian_phone(link["href"]))
+                    ), "")
+                if not discovered:
+                    discovered = next((
+                        address for link in soup.select('a[href^="mailto:" i]')
+                        for address in safe_candidates(link.get("href", ""))
+                    ), None)
+                    discovered = discovered or next(safe_candidates(soup.get_text(" ", strip=True)), None)
                     if discovered:
-                        break
-                except Exception:
-                    continue
-        domain_email_cache[domain_key] = discovered
-        if discovered:
-            await save_email(discovered, item["name"], str(response.url), item["specialty"])
+                        source = str(response.url)
+                if discovered and (phone or not needs_phone):
+                    break
+            except Exception:
+                continue
+    return discovered, phone, source
 
 
-async def save_email(email, name, source, specialty):
+async def save_email(email, name, source, specialty, identity=None):
     domain = email.rsplit("@", 1)[-1]
     if not await mx_exists(domain):
         return
     global pending_export_rows
     async with email_write_lock:
         if LEAD_LIMIT is not None and conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0] >= LEAD_LIMIT:
-            return
+            if not conn.execute("SELECT 1 FROM emails WHERE email=?", (email,)).fetchone():
+                return
         email_cursor = conn.execute("INSERT OR IGNORE INTO emails(email,name,mx_ok,source) VALUES(?,?,1,?)", (email, name, source))
         category_cursor = conn.execute("INSERT OR IGNORE INTO email_categories(email,name,specialty) VALUES(?,?,?)", (email, name, specialty))
-        if email_cursor.rowcount or category_cursor.rowcount:
+        associated = identity and conn.execute(
+            "INSERT OR IGNORE INTO business_emails(id,email) VALUES(?,?)", (identity, email)
+        ).rowcount
+        if email_cursor.rowcount or category_cursor.rowcount or associated:
             conn.commit()
-            if category_cursor.rowcount:
+            if category_cursor.rowcount or associated:
                 dirty_specialties.add(specialty)
             pending_export_rows += 1
             if pending_export_rows >= EXPORT_BATCH_SIZE:
@@ -302,7 +355,10 @@ async def save_email(email, name, source, specialty):
 
 
 def export_csv(changed_specialties=None, initialize_categories=False):
-    return export_country(conn, OUT_DIR, None if initialize_categories else (changed_specialties or []))
+    return export_country(
+        conn, OUT_DIR, None if initialize_categories else (changed_specialties or []),
+        include_contacts=INCLUDE_CONTACTS, export_businesses=initialize_categories,
+    )
 
 
 def watchdog_ping():
@@ -326,16 +382,18 @@ async def maps_records(page, city, specialty):
         try:
             await feed.wait_for(state="visible", timeout=8000)
         except PlaywrightTimeoutError:
-            return await without_feed(page)
+            return await without_feed(page, include_contacts=INCLUDE_CONTACTS)
         results = {}
         for _ in range(SCROLL_ROUNDS + 1):
             state = await page.evaluate("window.APP_INITIALIZATION_STATE")
-            for item in records_from_state(state):
-                results.setdefault(item["name"] + "|" + item["website"], item)
+            for item in records_from_state(state, include_contacts=INCLUDE_CONTACTS):
+                results.setdefault(business_id(item), item)
             if len(results) >= 90:
                 break
             await feed.evaluate("el => el.scrollTop = el.scrollHeight")
             await page.wait_for_timeout(950)
+        if INCLUDE_CONTACTS and not results:
+            raise RuntimeError("Maps feed did not expose any readable businesses")
         return list(results.values())
     except Exception as exc:
         logging.info("Maps query failed: %s / %s: %s", city, specialty, str(exc)[:180])
@@ -345,7 +403,8 @@ async def maps_records(page, city, specialty):
 async def run():
     cities = CITIES
     specialties = SPECIALTIES
-    business_count = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()[0]
+    count_businesses = "SELECT COUNT(*) FROM business_contacts" if INCLUDE_CONTACTS else "SELECT COUNT(*) FROM businesses"
+    business_count = conn.execute(count_businesses).fetchone()[0]
     email_count = export_csv(initialize_categories=True)
     deadline = campaign_deadline(conn, PLAN["name"], PLAN["duration_days"]) if PLAN else None
     if deadline is not None and time.time() >= deadline:
@@ -354,12 +413,13 @@ async def run():
         conn.close()
         return
     browser = BrowserManager(headless=True, locale=PROFILE["locale"], timezone_id=PROFILE["timezone"])
-    page = await asyncio.wait_for(browser.start(), timeout=90)
-    watchdog_ping()
     pending_sites: set[asyncio.Task] = set()
-    logging.info("START cities=%d specialties=%d businesses=%d emails=%d", len(cities), len(specialties), business_count, email_count)
     try:
+        page = await asyncio.wait_for(browser.start(), timeout=90)
+        watchdog_ping()
+        logging.info("START cities=%d specialties=%d businesses=%d emails=%d", len(cities), len(specialties), business_count, email_count)
         failed_streak = 0
+        searched = 0
         selected_specialties = specialties[:SPECIALTY_LIMIT_COUNT] if SPECIALTY_LIMIT_COUNT is not None else specialties
         for place, specialty in scheduled_queries(cities, selected_specialties, PLAN["phase_ends"] if PLAN else None):
             if deadline is not None and time.time() >= deadline:
@@ -374,6 +434,9 @@ async def run():
                 continue
             if not retry_ready(conn, city, specialty, time.time()):
                 continue
+            if options.max_queries is not None and searched >= options.max_queries:
+                return
+            searched += 1
             found = await maps_records(page, place, specialty)
             if found is None:
                 logging.warning("Retrying incomplete Maps search: %s | %s", city, specialty)
@@ -395,9 +458,20 @@ async def run():
                     query_complete = False
                     break
                 item["specialty"] = specialty
-                if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (item["name"].casefold()+"|"+item["website"].casefold(), specialty)).fetchone():
+                identity = business_id(item)
+                if INCLUDE_CONTACTS:
+                    conn.execute("""
+                        INSERT INTO business_contacts(id,name,website,address,phone,maps_url)
+                        VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET name=excluded.name, website=excluded.website,
+                            address=excluded.address, phone=COALESCE(NULLIF(excluded.phone,''), business_contacts.phone)
+                    """, (identity, item["name"], item["website"], item.get("address", ""),
+                          lithuanian_phone(item.get("phone")), item.get("maps_url", "")))
+                if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (identity, specialty)).fetchone():
+                    conn.commit()
                     continue
-                conn.execute("INSERT OR IGNORE INTO businesses(id,name,website,city) VALUES(?,?,?,?)", (item["name"].casefold()+"|"+item["website"].casefold(), item["name"], item["website"], city))
+                legacy_id = item["name"].casefold() + "|" + (item["website"] or item.get("address", "")).casefold()
+                conn.execute("INSERT OR IGNORE INTO businesses(id,name,website,city) VALUES(?,?,?,?)", (legacy_id, item["name"], item["website"], city))
                 conn.commit()
                 pending_sites.add(asyncio.create_task(checked_crawl(item)))
                 if len(pending_sites) >= max(8, options.site_concurrency * 3):
@@ -412,7 +486,7 @@ async def run():
                 conn.execute("DELETE FROM query_retries WHERE city=? AND specialty=?", (city,specialty))
                 conn.commit()
             watchdog_ping()
-            business_count = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()[0]
+            business_count = conn.execute(count_businesses).fetchone()[0]
             email_count = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
             logging.info("%s | %s | %d map businesses | %d DNS-checked emails", place["query"] if isinstance(place, dict) else city, specialty, business_count, email_count)
             if (LEAD_LIMIT is not None and email_count >= LEAD_LIMIT) or business_count >= MAX_BUSINESSES or email_count >= MAX_EMAILS:

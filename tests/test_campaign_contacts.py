@@ -1,0 +1,101 @@
+import runpy
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+from campaign_contacts import lithuanian_phone
+from campaign_storage import export_country, init_business_contacts
+from tests.test_campaign_storage import read
+
+
+@pytest.mark.parametrize("value", ["(0-675) 99093", "8 675 99093", "+370 675 99093", "00370 675 99093"])
+def test_lithuanian_dialing_formats(value):
+    assert lithuanian_phone(value) == "+37067599093"
+
+
+def test_invalid_and_foreign_numbers_are_not_promoted():
+    assert not lithuanian_phone("+44 7890 123456")
+    assert not lithuanian_phone("8 675 990938")
+
+
+@pytest.mark.asyncio
+async def test_lithuania_campaign_exports_contacts_for_both_kinds_of_listing(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py", "--overnight", "--max-queries", "1"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+
+    listing = [None] * 179
+    listing[10] = "0x12:0x34"
+    listing[11] = "Without a site"
+    listing[18] = "Business address"
+    listing[178] = [["(0-675) 99093"]]
+    with_site = listing.copy()
+    with_site[7] = ["https://business.test"]
+    with_site[10] = "0x12:0x35"
+    with_site[11] = "With a site"
+    with_site[178] = None
+
+    async def maps(*args):
+        return state["records_from_state"]([listing, with_site], include_contacts=True)
+
+    async def site(*args):
+        return "contact@business.test", "+37061234567", "https://business.test/kontaktai"
+
+    async def valid_domain(*args):
+        return True
+
+    class Browser:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            return object()
+
+        async def close(self):
+            pass
+
+    state.update(CITIES=["Vilnius"], SPECIALTIES=["kirpykla"], BrowserManager=Browser,
+                 maps_records=maps, website_contacts=site, mx_exists=valid_domain)
+    try:
+        await state["run"]()
+    finally:
+        state["campaign_lock"].close()
+
+    out = tmp_path / "leads" / "lithuania"
+    businesses = {row[0]: row for row in read(out / "all_businesses.csv")[1:]}
+    assert businesses["Without a site"][1:5] == ["", "+37067599093", "Nenurodyta Google Maps", ""]
+    assert businesses["With a site"][1:5] == ["contact@business.test", "+37061234567", "Nurodyta", "https://business.test"]
+    assert businesses["Without a site"][-1] == "https://www.google.com/maps?cid=52"
+    assert read(out / "all_leads.csv")[1:] == [businesses["With a site"]]
+    assert read(out / "categories" / "kirpykla.csv")[1:] == [businesses["With a site"]]
+
+
+def test_upgrade_preserves_existing_emails_and_refreshes_completed_queries_once(tmp_path):
+    with sqlite3.connect(":memory:") as conn:
+        conn.executescript("""
+            CREATE TABLE queries (done INTEGER);
+            INSERT INTO queries VALUES (1);
+            CREATE TABLE checked_business_categories (id TEXT);
+            INSERT INTO checked_business_categories VALUES ('old');
+            CREATE TABLE query_retries (attempts INTEGER);
+            CREATE TABLE emails (name TEXT, email TEXT);
+            INSERT INTO emails VALUES ('Legacy business', 'old@business.test');
+            CREATE TABLE email_categories (name TEXT, email TEXT, specialty TEXT);
+        """)
+        init_business_contacts(conn, refresh=False)
+        assert conn.execute("SELECT done FROM queries").fetchone() == (1,)
+        init_business_contacts(conn, refresh=True)
+        assert conn.execute("SELECT done FROM queries").fetchone() == (0,)
+        assert not conn.execute("SELECT * FROM checked_business_categories").fetchall()
+        export_country(conn, tmp_path, include_contacts=True)
+        assert read(tmp_path / "all_leads.csv")[1] == ["Legacy business", "old@business.test", "", "", "", "", ""]
+        conn.execute("UPDATE queries SET done = 1")
+        init_business_contacts(conn, refresh=True)
+        assert conn.execute("SELECT done FROM queries").fetchone() == (1,)

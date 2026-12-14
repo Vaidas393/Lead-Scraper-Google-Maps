@@ -92,7 +92,7 @@ class BrowserManager:
         )
         if "consent.google.com" in self._page.url:
             await self._page.get_by_role("button", name="Reject all", exact=True).click()
-            await self._page.wait_for_url("https://www.google.com/maps**")
+            await self._page.wait_for_url("https://www.google.com/maps**", wait_until="commit")
 
         logger.info(
             f"New context: {viewport['width']}x{viewport['height']}, "

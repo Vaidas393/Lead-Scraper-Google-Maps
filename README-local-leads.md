@@ -1,6 +1,14 @@
-# Lietuvos verslų vieši el. paštai
+# Lietuvos verslų vieši kontaktai
 
-CSV failai saugomi atidaryto darbo aplanko šaknyje, `../leads/lithuania/`, kad juos būtų lengva rasti. `all_leads.csv` turi tik du stulpelius: `Pavadinimas` ir `El. paštas`. Specialybės CSV sukuriami tik radus pirmą adresą tai specialybei, todėl tuščių failų krūvos nėra.
+CSV failai pagal nutylėjimą saugomi aplanke ../leads/lithuania/. Juose yra įmonės pavadinimas, el. paštas, telefonas, svetainės būsena, svetainės arba socialinio profilio nuoroda, adresas ir „Google Maps“ nuoroda.
+
+- all_leads.csv pateikia vieną eilutę kiekvienam el. paštui. Jei tuo adresu naudojasi kelios įmonės arba filialai, jų kontaktus rasi all_businesses.csv.
+- all_businesses.csv apima ir įmones, kurioms el. pašto arba svetainės nuorodos nerasta.
+- categories/ pateikia el. pašto sąrašus pagal rastas specialybes.
+
+Būsena „Nenurodyta Google Maps“ reiškia, kad įraše svetainės nuorodos nėra. Telefonas imamas iš verslo įrašo arba iš svetainėje skelbiamo telefono nuorodos, kai įraše numerio trūksta. Lietuviški numeriai pateikiami +370 formatu.
+
+Pirmas Lietuvos kampanijos paleidimas po atnaujinimo dar kartą peržiūri ankstesnes paieškas, kad papildytų išsaugotus el. paštus. Iki pakartotinio susiejimo senų el. paštų nauji laukai gali likti tušti. Parametrui --results-dir galima perduoti katalogą su ankstesniu leads.sqlite3. Parametras --output-dir keičia CSV katalogą, o --max-queries apriboja naujų paieškų skaičių.
 
 Programa naudoja 238 atrinktas specialybes ir 103 Lietuvos miestus. Ji tikrina viešus verslo svetainių kontaktų puslapius ir `robots.txt`; adresą įrašo, jei jis paskelbtas viešai, o jo domenas turi MX arba A DNS įrašą. DNS patikra patvirtina domeną, bet ne konkrečios pašto dėžutės veikimą. Bendrame CSV el. paštai nedubliuojami.
 
