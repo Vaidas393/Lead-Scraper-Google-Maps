@@ -50,15 +50,18 @@ def parse_options():
     parser.add_argument("--only-specialty", action="append", default=[],
                         help="Search an exact configured specialty; repeat to select several")
     parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
-    parser.add_argument("--maps-workers", type=int, choices=range(1, 9), default=1,
-                        help="Parallel Maps searches in the overnight Lithuania campaign")
+    parser.add_argument("--maps-workers", type=int, choices=range(1, 9),
+                        help="Parallel Maps searches (default: 8 for Lithuania overnight, otherwise 1)")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
     parser.add_argument("--max-emails", type=int, default=300000)
     parser.add_argument("--export-only", action="store_true", help="Regenerate country CSVs from saved progress without scraping")
     parser.add_argument("--describe", action="store_true", help="Show campaign without starting or writing progress")
     args = parser.parse_args()
-    if args.maps_workers > 1 and (args.country != "lithuania" or not args.overnight):
+    parallel_campaign = args.country == "lithuania" and args.overnight
+    if args.maps_workers is None:
+        args.maps_workers = 8 if parallel_campaign else 1
+    if args.maps_workers > 1 and not parallel_campaign:
         parser.error("--maps-workers above 1 requires --country lithuania --overnight")
     return args
 
@@ -101,7 +104,7 @@ if options.only_specialty:
     SPECIALTIES = list(dict.fromkeys(options.only_specialty))
 if options.describe:
     print(json.dumps({"country": COUNTRY, "places": len(CITIES), "specialties": len(SPECIALTIES),
-                      "plan": options.plan, "duration_days": PLAN["duration_days"] if PLAN else None, "queries": len(CITIES)*len(SPECIALTIES), "output": str(OUT_DIR), "results": str(RESULTS)}))
+                      "plan": options.plan, "duration_days": PLAN["duration_days"] if PLAN else None, "queries": len(CITIES)*len(SPECIALTIES), "maps_workers": options.maps_workers, "output": str(OUT_DIR), "results": str(RESULTS)}))
     raise SystemExit(0)
 OUT = OUT_DIR / "all_leads.csv"
 BY_SPECIALTY = OUT_DIR / "categories"
@@ -498,7 +501,10 @@ async def run():
     try:
         page = await asyncio.wait_for(browser.start(), timeout=90)
         pages = [page]
-        for _ in range(options.maps_workers - 1):
+        page_count = options.maps_workers
+        if options.max_queries is not None:
+            page_count = max(1, min(page_count, options.max_queries))
+        for _ in range(page_count - 1):
             pages.append(await browser.new_page())
         watchdog_ping()
         logging.info("START cities=%d specialties=%d businesses=%d emails=%d maps_workers=%d",

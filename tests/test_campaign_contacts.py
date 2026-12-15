@@ -161,3 +161,21 @@ async def test_parallel_campaign_runs_distinct_specialties_with_shared_progress(
         assert check.execute("SELECT COUNT(*) FROM queries WHERE done=1").fetchone() == (2,)
         assert check.execute("SELECT COUNT(*) FROM business_contacts").fetchone() == (1,)
         assert check.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (2,)
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["--country", "lithuania", "--overnight"], 8),
+    (["--country", "lithuania", "--overnight", "--maps-workers", "4"], 4),
+    (["--country", "lithuania"], 1),
+    (["--country", "scotland", "--overnight"], 1),
+])
+def test_describe_reports_default_and_overridden_parallel_searches(args, expected):
+    import json
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "fast_leads.py", *args, "--describe"],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+    assert json.loads(result.stdout)["maps_workers"] == expected

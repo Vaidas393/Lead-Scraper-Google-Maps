@@ -8,6 +8,8 @@ python fast_leads.py --country scotland --overnight --site-concurrency 8
 python fast_leads.py --country scotland --describe
 ```
 
+Run full Lithuanian campaigns with eight concurrent Maps searches by default. Keep the eight-search setting for unattended Lithuanian runs and use an explicit `--maps-workers` value from 1 to 8 when measuring or troubleshooting throughput. The workers share one progress database and one CSV export.
+
 Scotland uses `campaigns/scotland.json` and 238 corresponding English terms in `campaigns/specialties-en.json`. It has separate state in `results/scotland/` and CSV exports in `../leads/scotland/`. Default country remains Lithuania for compatibility with the existing PowerShell launchers. Country records and existing Lithuanian exports are never copied into the Scotland database.
 
 Source: [GeoNames GB gazetteer](https://download.geonames.org/export/dump/GB.zip), downloaded 2026-09-27, [CC BY 4.0 attribution](https://www.geonames.org/). Includes all 6,665 current populated places, small localities and populated-place sections in the extract with country GB, admin1 SCT and feature codes PPL/PPLA/PPLA2/PPLA3/PPLA4/PPLC/PPLL/PPLX. Excludes abandoned, destroyed and historical places. Administrative area, coordinates and GeoNames IDs distinguish same-named places. The file includes cities, towns, villages and neighbourhoods, not 6,665 officially designated cities. The source cannot guarantee every settlement or business; Maps can return nearby businesses and caps search results.

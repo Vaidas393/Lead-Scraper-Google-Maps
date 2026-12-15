@@ -86,7 +86,7 @@ async def test_resume_unfinished_query_without_losing_category(tmp_path,monkeypa
     repo.mkdir()
     for name in ('fast_leads.py','cities.json','specialties.json'):
         shutil.copy2(root/name,repo/name)
-    monkeypatch.setattr(sys,'argv',['fast_leads.py','--overnight'])
+    monkeypatch.setattr(sys,'argv',['fast_leads.py','--overnight','--maps-workers','1'])
     class Browser:
         def __init__(self,**kwargs): pass
         async def start(self): return object()
