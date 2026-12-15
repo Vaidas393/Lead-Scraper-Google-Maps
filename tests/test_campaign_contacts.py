@@ -167,6 +167,7 @@ async def test_parallel_campaign_runs_distinct_specialties_with_shared_progress(
     (["--country", "lithuania", "--overnight"], 8),
     (["--country", "lithuania", "--overnight", "--maps-workers", "4"], 4),
     (["--country", "lithuania"], 1),
+    (["--country", "lithuania", "--overnight", "--maps-workers", "16"], 16),
     (["--country", "scotland", "--overnight"], 1),
 ])
 def test_describe_reports_default_and_overridden_parallel_searches(args, expected):

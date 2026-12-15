@@ -8,7 +8,7 @@ python fast_leads.py --country scotland --overnight --site-concurrency 8
 python fast_leads.py --country scotland --describe
 ```
 
-Run full Lithuanian campaigns with eight concurrent Maps searches by default. Keep the eight-search setting for unattended Lithuanian runs and use an explicit `--maps-workers` value from 1 to 8 when measuring or troubleshooting throughput. The workers share one progress database and one CSV export.
+Run full Lithuanian campaigns with eight concurrent Maps searches by default. Keep the eight-search setting for unattended Lithuanian runs and use an explicit `--maps-workers` value from 1 to 16 when measuring or troubleshooting throughput. The workers share one progress database and one CSV export.
 
 Scotland uses `campaigns/scotland.json` and 238 corresponding English terms in `campaigns/specialties-en.json`. It has separate state in `results/scotland/` and CSV exports in `../leads/scotland/`. Default country remains Lithuania for compatibility with the existing PowerShell launchers. Country records and existing Lithuanian exports are never copied into the Scotland database.
 

@@ -50,7 +50,7 @@ def parse_options():
     parser.add_argument("--only-specialty", action="append", default=[],
                         help="Search an exact configured specialty; repeat to select several")
     parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
-    parser.add_argument("--maps-workers", type=int, choices=range(1, 9),
+    parser.add_argument("--maps-workers", type=int, choices=range(1, 17),
                         help="Parallel Maps searches (default: 8 for Lithuania overnight, otherwise 1)")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
