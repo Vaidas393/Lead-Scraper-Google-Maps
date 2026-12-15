@@ -105,6 +105,12 @@ class BrowserManager:
         )
         return self._page
 
+    async def new_page(self) -> Page:
+        """Open an independent page in the active browser context."""
+        if self._context is None:
+            raise RuntimeError("Start the browser before opening another page")
+        return await self._context.new_page()
+
     async def _close_context(self):
         if self._context:
             try:

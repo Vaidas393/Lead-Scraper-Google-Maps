@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+from itertools import islice
 import re
 import sqlite3
 import sys
@@ -49,12 +50,17 @@ def parse_options():
     parser.add_argument("--only-specialty", action="append", default=[],
                         help="Search an exact configured specialty; repeat to select several")
     parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
+    parser.add_argument("--maps-workers", type=int, choices=range(1, 9), default=1,
+                        help="Parallel Maps searches in the overnight Lithuania campaign")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
     parser.add_argument("--max-emails", type=int, default=300000)
     parser.add_argument("--export-only", action="store_true", help="Regenerate country CSVs from saved progress without scraping")
     parser.add_argument("--describe", action="store_true", help="Show campaign without starting or writing progress")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.maps_workers > 1 and (args.country != "lithuania" or not args.overnight):
+        parser.error("--maps-workers above 1 requires --country lithuania --overnight")
+    return args
 
 options = parse_options()
 COUNTRY = options.country
@@ -409,6 +415,73 @@ async def maps_records(page, city, specialty):
         return None
 
 
+async def process_query(page, place, city, specialty, count_businesses):
+    found = await maps_records(page, place, specialty)
+    if found is None:
+        logging.warning("Retrying incomplete Maps search: %s | %s", city, specialty)
+        await asyncio.sleep(2)
+        found = await maps_records(page, place, specialty)
+    if found is None:
+        delay = defer_query(conn, city, specialty, time.time())
+        logging.warning("Deferred %s | %s for %ds", city, specialty, delay)
+        watchdog_ping()
+        return False
+
+    pending_sites: set[asyncio.Task] = set()
+    try:
+        query_complete = True
+        for item in found:
+            if LEAD_LIMIT is not None and conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0] >= LEAD_LIMIT:
+                query_complete = False
+                break
+            item["specialty"] = specialty
+            identity = business_id(item)
+            if INCLUDE_CONTACTS:
+                conn.execute("""
+                    INSERT INTO business_contacts(id,name,website,address,phone,maps_url)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, website=excluded.website,
+                        address=excluded.address, phone=COALESCE(NULLIF(excluded.phone,''), business_contacts.phone)
+                """, (identity, item["name"], item["website"], item.get("address", ""),
+                      lithuanian_phone(item.get("phone")), item.get("maps_url", "")))
+            if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (identity, specialty)).fetchone():
+                conn.commit()
+                continue
+            legacy_id = item["name"].casefold() + "|" + (item["website"] or item.get("address", "")).casefold()
+            conn.execute("INSERT OR IGNORE INTO businesses(id,name,website,city) VALUES(?,?,?,?)", (legacy_id, item["name"], item["website"], city))
+            conn.commit()
+            pending_sites.add(asyncio.create_task(checked_crawl(item)))
+            if len(pending_sites) >= max(8, options.site_concurrency * 3):
+                done, pending_sites = await asyncio.wait(pending_sites, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+        if pending_sites:
+            await asyncio.gather(*pending_sites)
+            pending_sites.clear()
+        if query_complete:
+            conn.execute("INSERT OR REPLACE INTO queries(city,specialty,done) VALUES(?,?,1)", (city,specialty))
+            conn.execute("DELETE FROM query_retries WHERE city=? AND specialty=?", (city,specialty))
+            conn.commit()
+        watchdog_ping()
+        business_count = conn.execute(count_businesses).fetchone()[0]
+        email_count = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
+        logging.info("%s | %s | %d map businesses | %d DNS-checked emails", place["query"] if isinstance(place, dict) else city, specialty, business_count, email_count)
+        return True
+    finally:
+        if pending_sites:
+            await asyncio.gather(*pending_sites, return_exceptions=True)
+
+
+def ready_queries(cities, specialties, workers, phase_ends):
+    if workers > 1:
+        counts = dict(conn.execute("SELECT specialty, COUNT(*) FROM queries WHERE done=1 GROUP BY specialty"))
+        specialties = [term for term in specialties if counts.get(term, 0) < len(cities)]
+    for place, specialty in scheduled_queries(cities, specialties, phase_ends, workers=workers):
+        city = str(place["geoname_id"]) if isinstance(place, dict) else place
+        done = conn.execute("SELECT done FROM queries WHERE city=? AND specialty=?", (city, specialty)).fetchone()
+        if not (done and done[0]) and retry_ready(conn, city, specialty, time.time()):
+            yield place, city, specialty
+
 async def run():
     cities = CITIES
     specialties = SPECIALTIES
@@ -422,85 +495,45 @@ async def run():
         conn.close()
         return
     browser = BrowserManager(headless=True, locale=PROFILE["locale"], timezone_id=PROFILE["timezone"])
-    pending_sites: set[asyncio.Task] = set()
     try:
         page = await asyncio.wait_for(browser.start(), timeout=90)
+        pages = [page]
+        for _ in range(options.maps_workers - 1):
+            pages.append(await browser.new_page())
         watchdog_ping()
-        logging.info("START cities=%d specialties=%d businesses=%d emails=%d", len(cities), len(specialties), business_count, email_count)
+        logging.info("START cities=%d specialties=%d businesses=%d emails=%d maps_workers=%d",
+                     len(cities), len(specialties), business_count, email_count, len(pages))
         failed_streak = 0
         searched = 0
         selected_specialties = specialties[:SPECIALTY_LIMIT_COUNT] if SPECIALTY_LIMIT_COUNT is not None else specialties
-        for place, specialty in scheduled_queries(cities, selected_specialties, PLAN["phase_ends"] if PLAN else None):
-            if deadline is not None and time.time() >= deadline:
-                logging.info("Campaign deadline reached; saving completed work")
-                return
-            city = str(place["geoname_id"]) if isinstance(place, dict) else place
-            if STOP.exists():
-                logging.info("Stopped at operator request")
-                return
-            done = conn.execute("SELECT done FROM queries WHERE city=? AND specialty=?", (city, specialty)).fetchone()
-            if done and done[0]:
-                continue
-            if not retry_ready(conn, city, specialty, time.time()):
-                continue
-            if options.max_queries is not None and searched >= options.max_queries:
-                return
-            searched += 1
-            found = await maps_records(page, place, specialty)
-            if found is None:
-                logging.warning("Retrying incomplete Maps search: %s | %s", city, specialty)
-                await page.wait_for_timeout(2000)
-                found = await maps_records(page, place, specialty)
-                if found is None:
-                    delay = defer_query(conn, city, specialty, time.time())
-                    logging.warning("Deferred %s | %s for %ds", city, specialty, delay)
-                    watchdog_ping()
-                    failed_streak += 1
-                    logging.error("Skipping failed search for now; it remains resumable: %s | %s", city, specialty)
-                    if failed_streak >= 4:
-                        raise RuntimeError("Four consecutive Maps failures; restart the browser and retry unfinished queries")
-                    continue
-            failed_streak = 0
-            query_complete = True
-            for item in found:
-                if LEAD_LIMIT is not None and conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0] >= LEAD_LIMIT:
-                    query_complete = False
-                    break
-                item["specialty"] = specialty
-                identity = business_id(item)
-                if INCLUDE_CONTACTS:
-                    conn.execute("""
-                        INSERT INTO business_contacts(id,name,website,address,phone,maps_url)
-                        VALUES(?,?,?,?,?,?)
-                        ON CONFLICT(id) DO UPDATE SET name=excluded.name, website=excluded.website,
-                            address=excluded.address, phone=COALESCE(NULLIF(excluded.phone,''), business_contacts.phone)
-                    """, (identity, item["name"], item["website"], item.get("address", ""),
-                          lithuanian_phone(item.get("phone")), item.get("maps_url", "")))
-                if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (identity, specialty)).fetchone():
-                    conn.commit()
-                    continue
-                legacy_id = item["name"].casefold() + "|" + (item["website"] or item.get("address", "")).casefold()
-                conn.execute("INSERT OR IGNORE INTO businesses(id,name,website,city) VALUES(?,?,?,?)", (legacy_id, item["name"], item["website"], city))
-                conn.commit()
-                pending_sites.add(asyncio.create_task(checked_crawl(item)))
-                if len(pending_sites) >= max(8, options.site_concurrency * 3):
-                    done, pending_sites = await asyncio.wait(pending_sites, return_when=asyncio.FIRST_COMPLETED)
-                    for task in done:
-                        task.result()
-            if pending_sites:
-                await asyncio.gather(*pending_sites)
-                pending_sites.clear()
-            if query_complete:
-                conn.execute("INSERT OR REPLACE INTO queries(city,specialty,done) VALUES(?,?,1)", (city,specialty))
-                conn.execute("DELETE FROM query_retries WHERE city=? AND specialty=?", (city,specialty))
-                conn.commit()
-            watchdog_ping()
+        ready = ready_queries(cities, selected_specialties, len(pages), PLAN["phase_ends"] if PLAN else None)
+        while not STOP.exists() and (deadline is None or time.time() < deadline):
+            size = len(pages)
+            if options.max_queries is not None:
+                size = max(0, min(size, options.max_queries - searched))
+            batch = list(islice(ready, size))
+            if not batch:
+                if size == 0:
+                    return
+                break
+            searched += len(batch)
+            outcomes = await asyncio.gather(*(
+                process_query(page, place, city, specialty, count_businesses)
+                for page, (place, city, specialty) in zip(pages, batch)
+            ), return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                failed_streak = 0 if outcome else failed_streak + 1
+            if failed_streak >= 4:
+                raise RuntimeError("Four consecutive Maps failures; restart the browser and retry unfinished queries")
             business_count = conn.execute(count_businesses).fetchone()[0]
             email_count = conn.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
-            logging.info("%s | %s | %d map businesses | %d DNS-checked emails", place["query"] if isinstance(place, dict) else city, specialty, business_count, email_count)
             if (LEAD_LIMIT is not None and email_count >= LEAD_LIMIT) or business_count >= MAX_BUSINESSES or email_count >= MAX_EMAILS:
                 logging.info("Requested lead limit reached; stopping after the test batch.")
                 return
+        if STOP.exists() or deadline is not None and time.time() >= deadline:
+            return
         if SPECIALTY_LIMIT_COUNT is None:
             completed = sum(
                 conn.execute("SELECT COUNT(*) FROM queries WHERE done=1 AND specialty=?", (term,)).fetchone()[0]
@@ -512,15 +545,6 @@ async def run():
         else:
             logging.info("Requested specialty test complete: %d specialties", len(selected_specialties))
     finally:
-        # Let already collected public sites finish, then make final atomic CSV.
-        if pending_sites:
-            try:
-                await asyncio.wait_for(asyncio.gather(*pending_sites, return_exceptions=True), timeout=75)
-            except asyncio.TimeoutError:
-                logging.warning("Some slow site checks exceeded 75 seconds; cancelling them and saving completed contacts.")
-                for task in pending_sites:
-                    task.cancel()
-                await asyncio.gather(*pending_sites, return_exceptions=True)
         export_csv(sorted(dirty_specialties), initialize_categories=True)
         await http.aclose()
         await browser.close()

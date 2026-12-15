@@ -2,11 +2,12 @@
 import time
 
 
-def scheduled_queries(cities, specialties, phase_ends=None):
+def scheduled_queries(cities, specialties, phase_ends=None, *, workers=1):
     if not phase_ends:
-        for specialty in specialties:
+        for start in range(0, len(specialties), workers):
             for city in cities:
-                yield city, specialty
+                for specialty in specialties[start:start + workers]:
+                    yield city, specialty
         return
     start = 0
     for end in phase_ends:

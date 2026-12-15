@@ -1,3 +1,4 @@
+import asyncio
 import runpy
 import shutil
 import sqlite3
@@ -113,3 +114,50 @@ def test_describe_limits_campaign_to_named_specialty():
     plan = json.loads(result.stdout)
     assert plan["specialties"] == 1
     assert plan["queries"] == plan["places"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_campaign_runs_distinct_specialties_with_shared_progress(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py", "--overnight", "--maps-workers", "2", "--max-queries", "2"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+    entered = []
+    both_searching = asyncio.Event()
+
+    class Browser:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            return "first page"
+
+        async def new_page(self):
+            return "second page"
+
+        async def close(self):
+            pass
+
+    async def maps(page, place, specialty):
+        entered.append((page, place, specialty))
+        if len(entered) == 2:
+            both_searching.set()
+        await asyncio.wait_for(both_searching.wait(), timeout=1)
+        return [{"name": "Shared business", "website": "", "phone": "+37061234567"}]
+
+    state.update(CITIES=["Vilnius", "Kaunas"], SPECIALTIES=["kirpykla", "barber"],
+                 BrowserManager=Browser, maps_records=maps)
+    try:
+        await state["run"]()
+    finally:
+        state["campaign_lock"].close()
+
+    assert entered == [("first page", "Vilnius", "kirpykla"), ("second page", "Vilnius", "barber")]
+    database = repo / "results" / "leads.sqlite3"
+    with sqlite3.connect(database) as check:
+        assert check.execute("SELECT COUNT(*) FROM queries WHERE done=1").fetchone() == (2,)
+        assert check.execute("SELECT COUNT(*) FROM business_contacts").fetchone() == (1,)
+        assert check.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (2,)
