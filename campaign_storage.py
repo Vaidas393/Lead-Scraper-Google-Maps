@@ -1,5 +1,6 @@
 """Country CSV exports and a process lock released by the OS after a crash."""
 import csv
+import logging
 import os
 import re
 import unicodedata
@@ -95,14 +96,22 @@ def all_business_rows(conn):
         yield name, email, *business_columns(website, phone, address, maps_url)
 
 
-def export_country(conn, directory, specialties=None, *, include_contacts=False, export_businesses=True):
+def export_country(conn, directory, specialties=None, *, include_contacts=False, export_businesses=True, skip_locked=False):
+    def write(path, rows, headers):
+        try:
+            atomic_csv(path, rows, headers)
+        except PermissionError as exc:
+            if not skip_locked or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            logging.getLogger(__name__).warning("Could not replace %s; saved SQLite data will be exported again", path)
+
     directory = Path(directory)
     rows = conn.execute('SELECT name,email FROM emails ORDER BY name COLLATE NOCASE,email').fetchall()
     headers = BUSINESS_HEADERS if include_contacts else BUSINESS_HEADERS[:2]
     lead_rows = with_business_columns(conn, rows) if include_contacts else rows
-    atomic_csv(directory / 'all_leads.csv', lead_rows, headers)
+    write(directory / 'all_leads.csv', lead_rows, headers)
     if include_contacts and export_businesses:
-        atomic_csv(directory / 'all_businesses.csv', all_business_rows(conn), headers)
+        write(directory / 'all_businesses.csv', all_business_rows(conn), headers)
     if specialties is None:
         specialties = [r[0] for r in conn.execute('SELECT DISTINCT specialty FROM email_categories')]
     for specialty in specialties:
@@ -110,6 +119,6 @@ def export_country(conn, directory, specialties=None, *, include_contacts=False,
         group = conn.execute('SELECT name,email FROM email_categories WHERE specialty=? ORDER BY name COLLATE NOCASE,email', (specialty,)).fetchall()
         if include_contacts:
             group = with_business_columns(conn, group)
-        atomic_csv(directory / 'categories' / f'{slug}.csv', group, headers)
+        write(directory / 'categories' / f'{slug}.csv', group, headers)
     return len(rows)
 

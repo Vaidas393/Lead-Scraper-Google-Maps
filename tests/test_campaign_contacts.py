@@ -99,3 +99,17 @@ def test_upgrade_preserves_existing_emails_and_refreshes_completed_queries_once(
         conn.execute("UPDATE queries SET done = 1")
         init_business_contacts(conn, refresh=True)
         assert conn.execute("SELECT done FROM queries").fetchone() == (1,)
+
+
+def test_describe_limits_campaign_to_named_specialty():
+    import json
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "fast_leads.py", "--only-specialty", "psichologas", "--describe"],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+    plan = json.loads(result.stdout)
+    assert plan["specialties"] == 1
+    assert plan["queries"] == plan["places"]

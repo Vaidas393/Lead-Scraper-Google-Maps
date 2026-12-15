@@ -46,6 +46,8 @@ def parse_options():
     mode.add_argument("--overnight", action="store_true")
     parser.add_argument("--output-dir", type=Path, help="Override the country CSV directory")
     parser.add_argument("--results-dir", type=Path, help="Use this directory for the country SQLite database")
+    parser.add_argument("--only-specialty", action="append", default=[],
+                        help="Search an exact configured specialty; repeat to select several")
     parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
@@ -84,6 +86,13 @@ if options.plan == "month":
     by_id = {p["geoname_id"]: p for p in CITIES}
     CITIES = [by_id[city_id] for city_id in PLAN["city_ids"]]
     SPECIALTIES = PLAN["specialties"]
+if options.only_specialty:
+    unknown = set(options.only_specialty).difference(SPECIALTIES)
+    if unknown:
+        raise SystemExit("Unknown specialties: " + ", ".join(sorted(unknown)))
+    if PLAN:
+        raise SystemExit("--only-specialty requires the full plan")
+    SPECIALTIES = list(dict.fromkeys(options.only_specialty))
 if options.describe:
     print(json.dumps({"country": COUNTRY, "places": len(CITIES), "specialties": len(SPECIALTIES),
                       "plan": options.plan, "duration_days": PLAN["duration_days"] if PLAN else None, "queries": len(CITIES)*len(SPECIALTIES), "output": str(OUT_DIR), "results": str(RESULTS)}))
@@ -357,7 +366,7 @@ async def save_email(email, name, source, specialty, identity=None):
 def export_csv(changed_specialties=None, initialize_categories=False):
     return export_country(
         conn, OUT_DIR, None if initialize_categories else (changed_specialties or []),
-        include_contacts=INCLUDE_CONTACTS, export_businesses=initialize_categories,
+        include_contacts=INCLUDE_CONTACTS, export_businesses=initialize_categories, skip_locked=True,
     )
 
 
@@ -493,7 +502,10 @@ async def run():
                 logging.info("Requested lead limit reached; stopping after the test batch.")
                 return
         if SPECIALTY_LIMIT_COUNT is None:
-            completed = conn.execute("SELECT COUNT(*) FROM queries WHERE done=1").fetchone()[0]
+            completed = sum(
+                conn.execute("SELECT COUNT(*) FROM queries WHERE done=1 AND specialty=?", (term,)).fetchone()[0]
+                for term in selected_specialties
+            )
             if completed < len(cities) * len(specialties):
                 raise RuntimeError("Incomplete searches remain; restart to retry them")
             logging.info("All city/specialty searches complete")

@@ -129,3 +129,29 @@ async def test_resume_unfinished_query_without_losing_category(tmp_path,monkeypa
     assert check.execute('SELECT COUNT(*) FROM email_categories').fetchone()[0]==4
     assert check.execute('SELECT COUNT(*) FROM queries WHERE done=1').fetchone()[0]==2
     check.close()
+
+
+def test_locked_business_export_does_not_interrupt_campaign(tmp_path, monkeypatch):
+    conn = database(tmp_path / "progress.db")
+    conn.executescript("""
+        CREATE TABLE business_contacts (id TEXT, name TEXT, website TEXT, address TEXT, phone TEXT, maps_url TEXT);
+        CREATE TABLE business_emails (id TEXT, email TEXT);
+    """)
+    out = tmp_path / "country"
+    export_country(conn, out, include_contacts=True)
+    business_file = out / "all_businesses.csv"
+    previous = business_file.read_bytes()
+    replace = Path.replace
+
+    def locked_file(source, destination):
+        if destination == business_file:
+            error = PermissionError("file is open")
+            error.winerror = 32
+            raise error
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", locked_file)
+    assert export_country(conn, out, include_contacts=True, skip_locked=True) == 1
+    assert business_file.read_bytes() == previous
+    assert (out / "categories" / "kirpykla.csv").exists()
+    conn.close()
