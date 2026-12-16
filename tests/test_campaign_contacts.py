@@ -4,6 +4,8 @@ import shutil
 import sqlite3
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -204,6 +206,34 @@ async def test_maps_search_retries_when_google_returns_the_city(tmp_path, monkey
         assert await state["maps_records"](object(), "Seda", "bakery") == [{"name": "Business"}]
         assert "bakery+in+Seda" in urls[0]
         assert "bakery+Seda" in urls[1]
+    finally:
+        await state["http"].aclose()
+        state["conn"].close()
+        state["campaign_lock"].close()
+
+
+@pytest.mark.asyncio
+async def test_maps_uses_visible_cards_when_embedded_results_are_missing(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+
+    listing = "https://www.google.com/maps/place/Business"
+    links = SimpleNamespace(evaluate_all=AsyncMock(return_value=[listing, listing]))
+    feed = SimpleNamespace(wait_for=AsyncMock(), evaluate=AsyncMock(), locator=Mock(return_value=links))
+    page = SimpleNamespace(goto=AsyncMock(), evaluate=AsyncMock(return_value=[]),
+                           wait_for_timeout=AsyncMock(), locator=Mock(return_value=SimpleNamespace(first=feed)))
+    card = {"name": "Business"}
+    state["without_feed"] = AsyncMock(return_value=[card])
+    try:
+        assert await state["read_maps_listing"](page, "https://www.google.com/maps/search/test", "Seda") == [card]
+        assert [call.args[0] for call in page.goto.await_args_list] == [
+            "https://www.google.com/maps/search/test", listing
+        ]
     finally:
         await state["http"].aclose()
         state["conn"].close()

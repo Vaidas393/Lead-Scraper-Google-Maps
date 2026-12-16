@@ -418,17 +418,37 @@ async def read_maps_listing(page, url, place):
     except PlaywrightTimeoutError:
         return await without_feed(page, include_contacts=INCLUDE_CONTACTS, city=place if INCLUDE_CONTACTS else None)
     results = {}
+    card_urls = {}
     for _ in range(SCROLL_ROUNDS + 1):
         state = await page.evaluate("window.APP_INITIALIZATION_STATE")
         for item in records_from_state(state, include_contacts=INCLUDE_CONTACTS):
             results.setdefault(business_id(item), item)
+        if INCLUDE_CONTACTS and not results:
+            links = await feed.locator('a[href*="/maps/place/"]').evaluate_all(
+                "(links) => links.map(link => link.href)"
+            )
+            for link in links:
+                if link.startswith("https://www.google.com/maps/place/"):
+                    card_urls[link] = None
         if len(results) >= 90:
             break
         await feed.evaluate("el => el.scrollTop = el.scrollHeight")
         await page.wait_for_timeout(950)
     if INCLUDE_CONTACTS and not results:
-        raise RuntimeError("Maps feed did not expose any readable businesses")
+        if not card_urls:
+            raise RuntimeError("Maps feed did not expose any readable businesses")
+        return await read_maps_cards(page, card_urls)
     return list(results.values())
+
+
+async def read_maps_cards(page, links):
+    """Read visible business detail cards when Maps' embedded results are missing."""
+    businesses = []
+    for link in links:
+        await page.goto(link, wait_until="domcontentloaded", timeout=25000)
+        await page.locator('div[role="main"] h1').first.wait_for(state="visible", timeout=8000)
+        businesses.extend(await without_feed(page, include_contacts=True))
+    return businesses
 
 
 async def process_query(page, place, city, specialty, count_businesses):

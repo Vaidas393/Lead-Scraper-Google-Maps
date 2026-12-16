@@ -11,11 +11,9 @@ async def without_feed(page, *, include_contacts=False, city=None):
     text = (await page.locator('body').inner_text(timeout=5000)).lower()
     if '/sorry/' in page.url or any(s in text for s in ('unusual traffic', 'verify you are human', 'before you continue to google')):
         raise RuntimeError('Maps access/consent page; query remains pending')
-    if city and '/maps/place/' in page.url and 'quick facts' in text:
-        headings = await page.locator('div[role="main"] h1').all_inner_texts()
-        if any(heading.strip().casefold() == city.strip().casefold() for heading in headings):
-            raise CityOnlyResult(city)
-    if await page.locator('div[role="main"] h1').count() and await page.locator('button[data-item-id="address"], button[data-item-id^="phone"], a[data-item-id="authority"]').count():
+    heading = page.locator('div[role="main"] h1')
+    contact = page.locator('button[data-item-id="address"], button[data-item-id^="phone"], a[data-item-id="authority"]')
+    if await heading.count() and await contact.count():
         detail = await extract_detail(page)
         if not detail.get('name'):
             raise RuntimeError('Single place did not expose a name')
@@ -32,6 +30,15 @@ async def without_feed(page, *, include_contacts=False, city=None):
         if website.startswith(('https://', 'http://')):
             return [{'name': detail['name'], 'website': website, 'address': detail.get('address') or ''}]
         return []  # Valid listing without a public website to crawl.
+    if city and '/maps/place/' in page.url and await heading.count():
+        headings = await heading.all_inner_texts()
+        if 'quick facts' in text or any(
+            heading.strip().casefold() == city.strip().casefold() for heading in headings
+        ):
+            raise CityOnlyResult(city)
+        panels = await page.locator('div[role="main"]:has(h1)').all_inner_texts()
+        if any('municipality' in panel.lower() and 'directions' in panel.lower() for panel in panels):
+            raise CityOnlyResult(city)
     if "google maps can't find" in text or 'no results found' in text:
         return []
     raise RuntimeError('Unrecognized Maps response: ' + text[:250])

@@ -1,4 +1,6 @@
 import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 import campaign_recovery as recovery
 
@@ -39,17 +41,20 @@ def test_retry_deferral_survives_restart_and_does_not_block_other_queries(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_city_card_does_not_count_as_a_business_result():
-    class City(Page):
-        url = 'https://www.google.com/maps/place/Seda/'
-
-        async def all_inner_texts(self):
-            return ['Seda']
-
-        def locator(self, selector):
-            if selector == 'div[role="main"] h1':
-                return self
-            return super().locator(selector)
-
+@pytest.mark.parametrize(("heading", "body", "city"), [
+    ("Seda", "Seda with Quick facts", "Seda"),
+    ("Drulenai", "Drulenai in Kupiskis District Municipality with Directions", "Kupiskis"),
+])
+async def test_city_card_does_not_count_as_a_business_result(heading, body, city):
+    locators = {
+        'body': SimpleNamespace(inner_text=AsyncMock(return_value=body)),
+        'div[role="main"] h1': SimpleNamespace(
+            count=AsyncMock(return_value=1), all_inner_texts=AsyncMock(return_value=[heading])
+        ),
+        'div[role="main"]:has(h1)': SimpleNamespace(all_inner_texts=AsyncMock(return_value=[body])),
+    }
+    default = SimpleNamespace(count=AsyncMock(return_value=0))
+    page = SimpleNamespace(url="https://www.google.com/maps/place/Seda/",
+                           locator=lambda selector: locators.get(selector, default))
     with pytest.raises(recovery.CityOnlyResult):
-        await recovery.without_feed(City('Seda\nQuick facts'), include_contacts=True, city='Seda')
+        await recovery.without_feed(page, include_contacts=True, city=city)
