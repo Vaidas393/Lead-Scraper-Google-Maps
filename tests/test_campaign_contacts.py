@@ -180,3 +180,31 @@ def test_describe_reports_default_and_overridden_parallel_searches(args, expecte
         cwd=root, capture_output=True, text=True, check=True,
     )
     assert json.loads(result.stdout)["maps_workers"] == expected
+
+
+@pytest.mark.asyncio
+async def test_maps_search_retries_when_google_returns_the_city(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+    urls = []
+
+    async def read_listing(page, url, city):
+        urls.append(url)
+        if len(urls) == 1:
+            raise state["CityOnlyResult"](city)
+        return [{"name": "Business"}]
+
+    state["read_maps_listing"] = read_listing
+    try:
+        assert await state["maps_records"](object(), "Seda", "bakery") == [{"name": "Business"}]
+        assert "bakery+in+Seda" in urls[0]
+        assert "bakery+Seda" in urls[1]
+    finally:
+        await state["http"].aclose()
+        state["conn"].close()
+        state["campaign_lock"].close()

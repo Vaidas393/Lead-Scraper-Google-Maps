@@ -36,3 +36,20 @@ def test_retry_deferral_survives_restart_and_does_not_block_other_queries(tmp_pa
     assert recovery.retry_ready(conn,'city','failed',1000)
     assert recovery.defer_query(conn,'city','failed',1000)==1800
     conn.close()
+
+
+@pytest.mark.asyncio
+async def test_city_card_does_not_count_as_a_business_result():
+    class City(Page):
+        url = 'https://www.google.com/maps/place/Seda/'
+
+        async def all_inner_texts(self):
+            return ['Seda']
+
+        def locator(self, selector):
+            if selector == 'div[role="main"] h1':
+                return self
+            return super().locator(selector)
+
+    with pytest.raises(recovery.CityOnlyResult):
+        await recovery.without_feed(City('Seda\nQuick facts'), include_contacts=True, city='Seda')

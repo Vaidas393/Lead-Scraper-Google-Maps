@@ -3,10 +3,18 @@ from campaign_contacts import maps_contact_url
 from scraper.extract import extract_detail
 
 
-async def without_feed(page, *, include_contacts=False):
+class CityOnlyResult(RuntimeError):
+    """The search opened the requested city instead of listing businesses."""
+
+
+async def without_feed(page, *, include_contacts=False, city=None):
     text = (await page.locator('body').inner_text(timeout=5000)).lower()
     if '/sorry/' in page.url or any(s in text for s in ('unusual traffic', 'verify you are human', 'before you continue to google')):
         raise RuntimeError('Maps access/consent page; query remains pending')
+    if city and '/maps/place/' in page.url and 'quick facts' in text:
+        headings = await page.locator('div[role="main"] h1').all_inner_texts()
+        if any(heading.strip().casefold() == city.strip().casefold() for heading in headings):
+            raise CityOnlyResult(city)
     if await page.locator('div[role="main"] h1').count() and await page.locator('button[data-item-id="address"], button[data-item-id^="phone"], a[data-item-id="authority"]').count():
         detail = await extract_detail(page)
         if not detail.get('name'):

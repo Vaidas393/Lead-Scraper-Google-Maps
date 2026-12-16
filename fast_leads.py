@@ -18,7 +18,7 @@ import os
 from campaign_contacts import lithuanian_phone, maps_contact_url
 from campaign_storage import CampaignLock, export_country, init_business_contacts
 from campaign_schedule import scheduled_queries, campaign_deadline
-from campaign_recovery import without_feed, init_retries, defer_query, retry_ready
+from campaign_recovery import CityOnlyResult, without_feed, init_retries, defer_query, retry_ready
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 import time
 from contextlib import suppress
@@ -390,32 +390,45 @@ def watchdog_ping():
 
 async def maps_records(page, city, specialty):
     from urllib.parse import quote_plus
+
     place = city["query"] if isinstance(city, dict) else city
-    query = quote_plus(f"{specialty} in {place}, {PROFILE['country']}")
     location = f"/@{city['latitude']},{city['longitude']},13z" if isinstance(city, dict) else ""
-    url = f"https://www.google.com/maps/search/{query}{location}?hl=en&gl={PROFILE['gl']}"
+    queries = [f"{specialty} in {place}, {PROFILE['country']}"]
+    if INCLUDE_CONTACTS:
+        queries.append(f"{specialty} {place}, {PROFILE['country']}")
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=25000)
-        feed = page.locator('div[role="feed"]').first
-        try:
-            await feed.wait_for(state="visible", timeout=8000)
-        except PlaywrightTimeoutError:
-            return await without_feed(page, include_contacts=INCLUDE_CONTACTS)
-        results = {}
-        for _ in range(SCROLL_ROUNDS + 1):
-            state = await page.evaluate("window.APP_INITIALIZATION_STATE")
-            for item in records_from_state(state, include_contacts=INCLUDE_CONTACTS):
-                results.setdefault(business_id(item), item)
-            if len(results) >= 90:
-                break
-            await feed.evaluate("el => el.scrollTop = el.scrollHeight")
-            await page.wait_for_timeout(950)
-        if INCLUDE_CONTACTS and not results:
-            raise RuntimeError("Maps feed did not expose any readable businesses")
-        return list(results.values())
+        for query in queries:
+            url = f"https://www.google.com/maps/search/{quote_plus(query)}{location}?hl=en&gl={PROFILE['gl']}"
+            try:
+                return await read_maps_listing(page, url, place)
+            except CityOnlyResult:
+                continue
+        logging.info("No business listings returned for %s | %s after both searches", place, specialty)
+        return []
     except Exception as exc:
         logging.info("Maps query failed: %s / %s: %s", city, specialty, str(exc)[:180])
         return None
+
+
+async def read_maps_listing(page, url, place):
+    await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+    feed = page.locator('div[role="feed"]').first
+    try:
+        await feed.wait_for(state="visible", timeout=8000)
+    except PlaywrightTimeoutError:
+        return await without_feed(page, include_contacts=INCLUDE_CONTACTS, city=place if INCLUDE_CONTACTS else None)
+    results = {}
+    for _ in range(SCROLL_ROUNDS + 1):
+        state = await page.evaluate("window.APP_INITIALIZATION_STATE")
+        for item in records_from_state(state, include_contacts=INCLUDE_CONTACTS):
+            results.setdefault(business_id(item), item)
+        if len(results) >= 90:
+            break
+        await feed.evaluate("el => el.scrollTop = el.scrollHeight")
+        await page.wait_for_timeout(950)
+    if INCLUDE_CONTACTS and not results:
+        raise RuntimeError("Maps feed did not expose any readable businesses")
+    return list(results.values())
 
 
 async def process_query(page, place, city, specialty, count_businesses):
