@@ -87,9 +87,7 @@ class BrowserManager:
         # playwright-stealth 2.x: Stealth().apply_stealth_async (replaces the
         # removed module-level stealth_async).
         await Stealth().apply_stealth_async(self._context)
-        if self.lightweight:
-            await self._context.route(re.compile(r"/maps/vt[/?]"), lambda route: route.abort())
-        self._page = await self._context.new_page()
+        self._page = await self.new_page()
 
         # EU sessions can land on Google's cookie choice instead of Maps.
         # Keep optional cookies disabled before beginning any searches.
@@ -114,7 +112,14 @@ class BrowserManager:
         """Open an independent page in the active browser context."""
         if self._context is None:
             raise RuntimeError("Start the browser before opening another page")
-        return await self._context.new_page()
+        page = await self._context.new_page()
+        if self.lightweight:
+            # Chromium blocks the map tiles itself. Maps asks for dozens a second, and
+            # Playwright's route() keeps every one in memory until the page closes.
+            session = await self._context.new_cdp_session(page)
+            await session.send("Network.enable")
+            await session.send("Network.setBlockedURLs", {"urls": ["*/maps/vt?*", "*/maps/vt/*"]})
+        return page
 
     async def _close_context(self):
         if self._context:
