@@ -27,11 +27,14 @@ class BrowserManager:
         proxy: dict | None = None,
         locale: str | None = None,
         timezone_id: str | None = None,
+        lightweight: bool = False,
     ):
         self.headless = settings.HEADLESS if headless is None else headless
         self.proxy = proxy
         self.locale = locale or settings.DEFAULT_LOCALE
         self.timezone_id = timezone_id or settings.DEFAULT_TIMEZONE
+
+        self.lightweight = lightweight  # Skip drawing the map; listings do not need it.
 
         self._playwright = None
         self._browser: Browser | None = None
@@ -47,7 +50,7 @@ class BrowserManager:
         self._playwright = await async_playwright().start()
         launch_kwargs = {
             "headless": self.headless,
-            "args": settings.BROWSER_ARGS,
+            "args": settings.BROWSER_ARGS + (settings.LIGHTWEIGHT_ARGS if self.lightweight else []),
         }
         if self.proxy:
             # Proxy goes on the launch so it also covers the initial connection.
@@ -84,6 +87,8 @@ class BrowserManager:
         # playwright-stealth 2.x: Stealth().apply_stealth_async (replaces the
         # removed module-level stealth_async).
         await Stealth().apply_stealth_async(self._context)
+        if self.lightweight:
+            await self._context.route(re.compile(r"/maps/vt[/?]"), lambda route: route.abort())
         self._page = await self._context.new_page()
 
         # EU sessions can land on Google's cookie choice instead of Maps.

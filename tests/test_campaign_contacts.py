@@ -165,12 +165,60 @@ async def test_parallel_campaign_runs_distinct_specialties_with_shared_progress(
         assert check.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (2,)
 
 
+@pytest.mark.asyncio
+async def test_page_starts_the_next_search_while_websites_are_checked(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py", "--overnight", "--maps-workers", "1", "--query-concurrency", "2"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+    page = SimpleNamespace(goto=AsyncMock())
+    second_search = asyncio.Event()
+    active = 0
+
+    class Browser:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            return page
+
+        async def close(self):
+            pass
+
+    async def maps(used, place, specialty):
+        nonlocal active
+        assert used is page and active == 0
+        active += 1
+        await asyncio.sleep(0)
+        active -= 1
+        if specialty == "barber":
+            second_search.set()
+        return [{"name": specialty, "website": f"https://{specialty}.test"}]
+
+    async def crawl(item):
+        await asyncio.wait_for(second_search.wait(), timeout=1)
+
+    state.update(CITIES=["Vilnius"], SPECIALTIES=["kirpykla", "barber", "spa"], BrowserManager=Browser,
+                 maps_records=maps, crawl_business=crawl)
+    try:
+        await state["run"]()
+    finally:
+        state["campaign_lock"].close()
+    assert page.goto.await_count == 3
+    with sqlite3.connect(repo / "results" / "leads.sqlite3") as check:
+        assert check.execute("SELECT COUNT(*) FROM queries WHERE done=1").fetchone() == (3,)
+
+
 @pytest.mark.parametrize(("args", "expected"), [
     (["--country", "lithuania", "--overnight"], 8),
     (["--country", "lithuania", "--overnight", "--maps-workers", "4"], 4),
     (["--country", "lithuania"], 1),
     (["--country", "lithuania", "--overnight", "--maps-workers", "16"], 16),
     (["--country", "scotland", "--overnight"], 1),
+    (["--country", "ireland", "--overnight"], 4),
 ])
 def test_describe_reports_default_and_overridden_parallel_searches(args, expected):
     import json
@@ -238,3 +286,49 @@ async def test_maps_uses_visible_cards_when_embedded_results_are_missing(tmp_pat
         await state["http"].aclose()
         state["conn"].close()
         state["campaign_lock"].close()
+
+
+@pytest.mark.asyncio
+async def test_slow_website_is_skipped_without_failing_the_query(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py", "--overnight"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+
+    async def hang(*args):
+        await asyncio.sleep(60)
+
+    state["SITE_TIMEOUT"] = 0.05
+    state["website_contacts"] = hang
+    state["maps_records"] = AsyncMock(return_value=[{
+        "name": "Slow", "website": "https://slow.test", "address": "Street", "phone": "+37061234567", "maps_url": "",
+    }])
+    conn = state["conn"]
+    try:
+        assert await state["process_query"](None, "Vilnius", "Vilnius", "barber", "SELECT COUNT(*) FROM business_contacts")
+        assert conn.execute("SELECT name, phone FROM business_contacts").fetchall() == [("Slow", "+37061234567")]
+        assert conn.execute("SELECT done FROM queries").fetchall() == [(1,)]
+        assert conn.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (1,)
+    finally:
+        await state["http"].aclose()
+        conn.close()
+        state["campaign_lock"].close()
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("(01) 234 5678", "+35312345678"),
+    ("+353 87 123 4567", "+353871234567"),
+    ("tel:00353214123456", "+353214123456"),
+    ("+353 (0)91 123 456", "+35391123456"),
+    ("1800 123 456", "1800123456"),
+    ("+44 28 9012 3456", ""),
+    ("+370 612 34567", ""),
+    (None, ""),
+])
+def test_irish_phone(value, expected):
+    from campaign_contacts import irish_phone
+
+    assert irish_phone(value) == expected

@@ -61,6 +61,7 @@ BROWSER_ARGS = [
     "--no-default-browser-check",
     "--disable-dev-shm-usage",
 ]
+LIGHTWEIGHT_ARGS = ["--disable-3d-apis", "--blink-settings=imagesEnabled=false"]
 
 # --- Anti-Detection Delays (seconds) ---
 SCROLL_DELAY_MIN = _env_float("SCROLL_DELAY_MIN", 1.5)
