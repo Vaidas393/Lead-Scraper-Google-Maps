@@ -16,6 +16,16 @@ Source: [GeoNames GB gazetteer](https://download.geonames.org/export/dump/GB.zip
 
 There are 1,586,270 place/specialty combinations. At 10 seconds each that is about 184 days before website checks and retries. This is an incremental long-running campaign, not a promise of a complete national directory. In the full plan, largest places run first within each specialty. Default safety caps are 1,000,000 businesses / 300,000 emails; override `--max-businesses` / `--max-emails` if required. Eight concurrent website checks and one Maps browser are used. Start with Scotland on the 2-vCPU/8-GB VPS; no England service is installed.
 
+## Ireland
+
+`campaigns/ireland.json` holds 12,154 places in the Republic of Ireland from the GeoNames IE extract (2026-12-22), largest first. The service covers the first 996, those with a recorded population, across 238 English terms. The 300 largest places finish every specialty before smaller ones start.
+
+```sh
+python fast_leads.py --country ireland --overnight --max-places 996 --maps-workers 4 --query-concurrency 16 --site-concurrency 24
+```
+
+Four Maps tabs search while up to 16 searches are in progress, so tabs do not wait for slow business websites. Map drawing is disabled because listings do not need it. On a 2-vCPU/8-GB VPS this is `deploy/ireland-leads.service`; install it like the Scotland service below. Progress is in `results/ireland/` and exports in `../leads/ireland/`. `all_businesses.csv` is refreshed when the campaign starts or stops.
+
 ## Ubuntu VPS
 
 Install Python venv support, create `.venv`, install `requirements.txt`, then run `.venv/bin/python -m playwright install --with-deps chromium`. Place this checkout at `/home/ubuntu/lt-leads`.

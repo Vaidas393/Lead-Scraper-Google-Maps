@@ -165,6 +165,53 @@ async def test_parallel_campaign_runs_distinct_specialties_with_shared_progress(
         assert check.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (2,)
 
 
+@pytest.mark.asyncio
+async def test_page_starts_the_next_search_while_websites_are_checked(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py", "--overnight", "--maps-workers", "1", "--query-concurrency", "2"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+    page = SimpleNamespace(goto=AsyncMock())
+    second_search = asyncio.Event()
+    active = 0
+
+    class Browser:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            return page
+
+        async def close(self):
+            pass
+
+    async def maps(used, place, specialty):
+        nonlocal active
+        assert used is page and active == 0
+        active += 1
+        await asyncio.sleep(0)
+        active -= 1
+        if specialty == "barber":
+            second_search.set()
+        return [{"name": specialty, "website": f"https://{specialty}.test"}]
+
+    async def crawl(item):
+        await asyncio.wait_for(second_search.wait(), timeout=1)
+
+    state.update(CITIES=["Vilnius"], SPECIALTIES=["kirpykla", "barber", "spa"], BrowserManager=Browser,
+                 maps_records=maps, crawl_business=crawl)
+    try:
+        await state["run"]()
+    finally:
+        state["campaign_lock"].close()
+    assert page.goto.await_count == 3
+    with sqlite3.connect(repo / "results" / "leads.sqlite3") as check:
+        assert check.execute("SELECT COUNT(*) FROM queries WHERE done=1").fetchone() == (3,)
+
+
 @pytest.mark.parametrize(("args", "expected"), [
     (["--country", "lithuania", "--overnight"], 8),
     (["--country", "lithuania", "--overnight", "--maps-workers", "4"], 4),
