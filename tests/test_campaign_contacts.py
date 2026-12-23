@@ -255,7 +255,7 @@ async def test_maps_search_retries_when_google_returns_the_city(tmp_path, monkey
         assert "bakery+in+Seda" in urls[0]
         assert "bakery+Seda" in urls[1]
     finally:
-        await state["http"].aclose()
+        await state["http_transport"].aclose()
         state["conn"].close()
         state["campaign_lock"].close()
 
@@ -283,7 +283,7 @@ async def test_maps_uses_visible_cards_when_embedded_results_are_missing(tmp_pat
             "https://www.google.com/maps/search/test", listing
         ]
     finally:
-        await state["http"].aclose()
+        await state["http_transport"].aclose()
         state["conn"].close()
         state["campaign_lock"].close()
 
@@ -313,8 +313,51 @@ async def test_slow_website_is_skipped_without_failing_the_query(tmp_path, monke
         assert conn.execute("SELECT done FROM queries").fetchall() == [(1,)]
         assert conn.execute("SELECT COUNT(*) FROM checked_business_categories").fetchone() == (1,)
     finally:
-        await state["http"].aclose()
+        await state["http_transport"].aclose()
         conn.close()
+        state["campaign_lock"].close()
+
+
+@pytest.mark.asyncio
+async def test_websites_keep_their_own_cookies_and_do_not_share_them(tmp_path, monkeypatch):
+    import httpx
+
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("fast_leads.py", "cities.json", "specialties.json"):
+        shutil.copy2(root / name, repo / name)
+    monkeypatch.setattr(sys, "argv", ["fast_leads.py"])
+    state = runpy.run_path(str(repo / "fast_leads.py"), run_name="campaign_test")["run"].__globals__
+    clients = []
+
+    def site(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        # A cookie wall: the page opens only after the redirect cookie comes back.
+        if "seen=1" not in request.headers.get("cookie", ""):
+            return httpx.Response(302, headers={"set-cookie": "seen=1; Path=/", "location": str(request.url)})
+        return httpx.Response(200, html=f"<p>info@{request.url.host}</p>")
+
+    real_client = state["website_client"]
+
+    def tracked_client():
+        clients.append(real_client())
+        return clients[-1]
+
+    async def public(host):
+        return True
+
+    await state["http_transport"].aclose()
+    state.update(http_transport=httpx.MockTransport(site), website_client=tracked_client, public_host=public)
+    try:
+        for host in ("one.ie", "two.ie"):
+            url = f"https://{host}/"
+            found = await state["website_contacts"](url, host, state["urlparse"](url), False)
+            assert found == (f"info@{host}", "", url)
+        assert [{cookie.domain for cookie in client.cookies.jar} for client in clients] == [{"one.ie"}, {"two.ie"}]
+    finally:
+        state["conn"].close()
         state["campaign_lock"].close()
 
 

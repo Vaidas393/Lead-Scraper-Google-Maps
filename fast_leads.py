@@ -156,8 +156,16 @@ mx_cache: dict[str, bool] = {}
 email_write_lock = asyncio.Lock()
 dirty_specialties: set[str] = set()
 pending_export_rows = 0
-http = httpx.AsyncClient(timeout=httpx.Timeout(9, connect=5), follow_redirects=True,
-                         headers={"User-Agent": USER_AGENT}, max_redirects=4)
+http_transport = httpx.AsyncHTTPTransport()
+
+
+def website_client():
+    """Give each website its own cookies; httpx copies the whole jar on every request.
+
+    Connections are shared through http_transport, so only http_transport is closed.
+    """
+    return httpx.AsyncClient(transport=http_transport, timeout=httpx.Timeout(9, connect=5), follow_redirects=True,
+                             headers={"User-Agent": USER_AGENT}, max_redirects=4)
 
 
 def safe_candidates(raw: str):
@@ -256,7 +264,7 @@ async def mx_exists(domain: str) -> bool:
     return mx_cache[domain]
 
 
-async def robots_for(origin: str):
+async def robots_for(origin: str, http):
     if origin not in robots_cache:
         parser = RobotFileParser()
         try:
@@ -322,7 +330,8 @@ async def website_contacts(website, host, parsed, needs_phone):
     if not await public_host(host):
         return None, "", website
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    robots = await robots_for(origin)
+    http = website_client()
+    robots = await robots_for(origin, http)
     paths = [website]
     contact_paths = ("/kontaktai", "/apie-mus", "/contact", "/contact-us", "/about") if COUNTRY == "lithuania" else ("/contact", "/contact-us", "/about", "/about-us")
     for page in contact_paths:
@@ -545,7 +554,7 @@ async def run():
     deadline = campaign_deadline(conn, PLAN["name"], PLAN["duration_days"]) if PLAN else None
     if deadline is not None and time.time() >= deadline:
         logging.info("Campaign deadline reached; saved contacts are ready")
-        await http.aclose()
+        await http_transport.aclose()
         conn.close()
         return
     browser = BrowserManager(headless=True, locale=PROFILE["locale"], timezone_id=PROFILE["timezone"],
@@ -629,7 +638,7 @@ async def run():
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
         export_csv(sorted(dirty_specialties), initialize_categories=True)
-        await http.aclose()
+        await http_transport.aclose()
         await browser.close()
         conn.close()
 
