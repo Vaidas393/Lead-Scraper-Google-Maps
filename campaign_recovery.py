@@ -1,10 +1,19 @@
 """Distinguish single-place responses from actual search failures."""
+from urllib.parse import unquote_plus
+
 from campaign_contacts import maps_contact_url
 from scraper.extract import extract_detail
 
 
 class CityOnlyResult(RuntimeError):
     """The search opened the requested city instead of listing businesses."""
+
+
+def address_from_place_url(url, name):
+    """Read the address Maps puts after the business name in a place URL."""
+    label = unquote_plus(url.partition('/maps/place/')[2].split('/', 1)[0])
+    prefix = name + ', '
+    return label[len(prefix):].strip() if label.casefold().startswith(prefix.casefold()) else ''
 
 
 async def without_feed(page, *, include_contacts=False, city=None):
@@ -39,6 +48,14 @@ async def without_feed(page, *, include_contacts=False, city=None):
         panels = await page.locator('div[role="main"]:has(h1)').all_inner_texts()
         if any('municipality' in panel.lower() and 'directions' in panel.lower() for panel in panels):
             raise CityOnlyResult(city)
+    if include_contacts and '/maps/place/' in page.url and await heading.count():
+        # Maps can open one business without any contact buttons. Towns do not
+        # offer "Suggest an edit on <name>", so they never match here.
+        for name in await heading.all_inner_texts():
+            name = name.strip()
+            if name and f'suggest an edit on {name.lower()}' in text:
+                return [{'name': name, 'website': '', 'address': address_from_place_url(page.url, name),
+                         'phone': '', 'email': '', 'maps_url': maps_contact_url(page.url)}]
     if "google maps can't find" in text or 'no results found' in text:
         return []
     raise RuntimeError('Unrecognized Maps response: ' + text[:250])

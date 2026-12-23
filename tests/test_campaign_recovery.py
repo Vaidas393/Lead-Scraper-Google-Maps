@@ -58,3 +58,35 @@ async def test_city_card_does_not_count_as_a_business_result(heading, body, city
                            locator=lambda selector: locators.get(selector, default))
     with pytest.raises(recovery.CityOnlyResult):
         await recovery.without_feed(page, include_contacts=True, city=city)
+
+
+def place_page(url, heading, body):
+    locators = {
+        'body': SimpleNamespace(inner_text=AsyncMock(return_value=body)),
+        'div[role="main"] h1': SimpleNamespace(
+            count=AsyncMock(return_value=1), all_inner_texts=AsyncMock(return_value=[heading])
+        ),
+        'div[role="main"]:has(h1)': SimpleNamespace(all_inner_texts=AsyncMock(return_value=[body])),
+    }
+    default = SimpleNamespace(count=AsyncMock(return_value=0))
+    return SimpleNamespace(url=url, locator=lambda selector: locators.get(selector, default))
+
+
+@pytest.mark.asyncio
+async def test_single_business_without_contact_buttons_is_kept():
+    page = place_page(
+        "https://www.google.com/maps/place/Naas+Dental+Clinic,+Dublin+Rd,+Naas+East,+Naas,+Co.+Kildare/@53.2,-6.6,13z/data=!1s0x12:0x34",
+        "Naas Dental Clinic", "Naas Dental Clinic Building Directions Suggest an edit on Naas Dental Clinic",
+    )
+    assert await recovery.without_feed(page, include_contacts=True, city="Naas") == [{
+        "name": "Naas Dental Clinic", "website": "", "address": "Dublin Rd, Naas East, Naas, Co. Kildare",
+        "phone": "", "email": "", "maps_url": "https://www.google.com/maps?cid=52",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_neighbouring_town_card_is_not_saved_as_a_business():
+    page = place_page("https://www.google.com/maps/place/Kinsaley,+Co.+Dublin/@53.4,-6.2,13z",
+                      "Kinsaley", "Kinsaley Co. Dublin Directions Save Nearby Share Photos")
+    with pytest.raises(RuntimeError):
+        await recovery.without_feed(page, include_contacts=True, city="Kinsealy-Drinan")

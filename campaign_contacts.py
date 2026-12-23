@@ -15,6 +15,21 @@ def lithuanian_phone(value):
     return ""
 
 
+IE_PHONE = re.compile(
+    r"(?<![\d+])(?:(?:\+353|00353)[\s().-]*(?:0[\s().-]*)?|0)([1-9](?:[\s().-]*\d){6,8})(?![\s().-]*\d)"
+)
+IE_SERVICE_PHONE = re.compile(r"(?<![\d+])(1[58]\d0(?:[\s().-]*\d){6})(?![\s().-]*\d)")
+
+
+def irish_phone(value):
+    """Return an Irish public contact number, international where dialable."""
+    match = IE_PHONE.search(value or "")
+    if match:
+        return "+353" + re.sub(r"\D", "", match[1])
+    match = IE_SERVICE_PHONE.search(value or "")
+    return re.sub(r"\D", "", match[1]) if match else ""
+
+
 def website_status(website):
     if not website:
         return "Nenurodyta Google Maps"

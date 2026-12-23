@@ -15,7 +15,7 @@ import sys
 import signal
 import socket
 import os
-from campaign_contacts import lithuanian_phone, maps_contact_url
+from campaign_contacts import irish_phone, lithuanian_phone, maps_contact_url
 from campaign_storage import CampaignLock, export_country, init_business_contacts
 from campaign_schedule import scheduled_queries, campaign_deadline
 from campaign_recovery import CityOnlyResult, without_feed, init_retries, defer_query, retry_ready
@@ -40,7 +40,7 @@ from scraper.parsers import is_valid_email
 def parse_options():
     parser = argparse.ArgumentParser(description="Collect public business contacts, with separate country progress.")
     parser.add_argument("--plan", choices=("full", "month"), default="full")
-    parser.add_argument("--country", choices=("lithuania", "scotland"), default="lithuania")
+    parser.add_argument("--country", choices=("lithuania", "scotland", "ireland"), default="lithuania")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-limit", type=int, default=10)
     mode.add_argument("--pilot-specialties", type=int)
@@ -50,24 +50,28 @@ def parse_options():
     parser.add_argument("--only-specialty", action="append", default=[],
                         help="Search an exact configured specialty; repeat to select several")
     parser.add_argument("--max-queries", type=int, help="Stop after this many new Maps searches")
+    parser.add_argument("--max-places", type=int, help="Search only the first N configured places (largest first for Ireland)")
     parser.add_argument("--maps-workers", type=int, choices=range(1, 17),
-                        help="Parallel Maps searches (default: 8 for Lithuania overnight, otherwise 1)")
+                        help="Parallel Maps searches (overnight default: 8 for Lithuania, 4 for Ireland; otherwise 1)")
     parser.add_argument("--site-concurrency", type=int, default=8)
     parser.add_argument("--max-businesses", type=int, default=1000000)
     parser.add_argument("--max-emails", type=int, default=300000)
     parser.add_argument("--export-only", action="store_true", help="Regenerate country CSVs from saved progress without scraping")
     parser.add_argument("--describe", action="store_true", help="Show campaign without starting or writing progress")
     args = parser.parse_args()
-    parallel_campaign = args.country == "lithuania" and args.overnight
+    if args.max_places is not None and args.max_places < 1:
+        parser.error("--max-places must be at least 1")
+    parallel_campaign = args.country in ("lithuania", "ireland") and args.overnight
     if args.maps_workers is None:
-        args.maps_workers = 8 if parallel_campaign else 1
+        args.maps_workers = {"lithuania": 8, "ireland": 4}[args.country] if parallel_campaign else 1
     if args.maps_workers > 1 and not parallel_campaign:
-        parser.error("--maps-workers above 1 requires --country lithuania --overnight")
+        parser.error("--maps-workers above 1 requires --country lithuania or ireland with --overnight")
     return args
 
 options = parse_options()
 COUNTRY = options.country
-INCLUDE_CONTACTS = COUNTRY == "lithuania"
+INCLUDE_CONTACTS = COUNTRY in ("lithuania", "ireland")
+contact_phone = irish_phone if COUNTRY == "ireland" else lithuanian_phone
 if COUNTRY == "lithuania":
     PROFILE = {"country": "Lithuania", "gl": "lt", "locale": "lt-LT", "timezone": "Europe/Vilnius"}
     CITIES = json.loads((ROOT / "cities.json").read_text(encoding="utf-8-sig"))["cities"]
@@ -95,6 +99,8 @@ if options.plan == "month":
     by_id = {p["geoname_id"]: p for p in CITIES}
     CITIES = [by_id[city_id] for city_id in PLAN["city_ids"]]
     SPECIALTIES = PLAN["specialties"]
+if options.max_places is not None:
+    CITIES = CITIES[:options.max_places]
 if options.only_specialty:
     unknown = set(options.only_specialty).difference(SPECIALTIES)
     if unknown:
@@ -115,6 +121,7 @@ MAX_EMAILS = options.max_emails
 LEAD_LIMIT = None if options.overnight or options.pilot_specialties else max(1, options.test_limit)
 SPECIALTY_LIMIT_COUNT = options.pilot_specialties
 EXPORT_BATCH_SIZE = 10
+SITE_TIMEOUT = 120
 SCROLL_ROUNDS = 8 if COUNTRY == "scotland" else 2
 USER_AGENT = "PublicBusinessContacts/1.0 (polite contact-page crawler)"
 logging.basicConfig(handlers=[RotatingFileHandler(RESULTS / "fast-leads.log", maxBytes=10_000_000,
@@ -200,7 +207,7 @@ def records_from_state(state, *, include_contacts=False):
                     item["phone"] = next((
                         phone for fields in phones if isinstance(fields, list)
                         for value in fields if isinstance(value, str)
-                        if (phone := lithuanian_phone(value))
+                        if (phone := contact_phone(value))
                     ), "")
                     item["maps_url"] = maps_contact_url(node[10])
                 found.setdefault(business_id(item), item)
@@ -274,7 +281,11 @@ async def checked_crawl(item):
         if email:
             await save_email(email, item["name"], item.get("maps_url", ""), item["specialty"], identity)
     if item["website"]:
-        await asyncio.wait_for(crawl_business(item), timeout=120)
+        try:
+            await asyncio.wait_for(crawl_business(item), timeout=SITE_TIMEOUT)
+        except TimeoutError:
+            # One unresponsive website must not stop the campaign; its Maps details are already saved.
+            logging.warning("Website check timed out, skipping: %s", item["website"][:200])
     conn.execute("INSERT OR IGNORE INTO checked_business_categories(id,specialty) VALUES(?,?)", (identity,item["specialty"]))
     conn.commit()
 
@@ -285,7 +296,7 @@ async def crawl_business(item):
     host = (parsed.hostname or "").lower()
     if not host or parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
         return
-    needs_phone = INCLUDE_CONTACTS and not lithuanian_phone(item.get("phone"))
+    needs_phone = INCLUDE_CONTACTS and not contact_phone(item.get("phone"))
     site_key = website if INCLUDE_CONTACTS else host.removeprefix("www.")
     cache_key = (site_key, needs_phone)
     lock = domain_locks.setdefault(site_key, asyncio.Lock())
@@ -330,7 +341,7 @@ async def website_contacts(website, host, parsed, needs_phone):
                 if needs_phone and not phone:
                     phone = next((
                         number for link in soup.select('a[href^="tel:" i]')
-                        if (number := lithuanian_phone(link["href"]))
+                        if (number := contact_phone(link["href"]))
                     ), "")
                 if not discovered:
                     discovered = next((
@@ -400,7 +411,7 @@ async def maps_records(page, city, specialty):
         for query in queries:
             url = f"https://www.google.com/maps/search/{quote_plus(query)}{location}?hl=en&gl={PROFILE['gl']}"
             try:
-                return await read_maps_listing(page, url, place)
+                return await read_maps_listing(page, url, city["name"] if isinstance(city, dict) else city)
             except CityOnlyResult:
                 continue
         logging.info("No business listings returned for %s | %s after both searches", place, specialty)
@@ -479,7 +490,7 @@ async def process_query(page, place, city, specialty, count_businesses):
                     ON CONFLICT(id) DO UPDATE SET name=excluded.name, website=excluded.website,
                         address=excluded.address, phone=COALESCE(NULLIF(excluded.phone,''), business_contacts.phone)
                 """, (identity, item["name"], item["website"], item.get("address", ""),
-                      lithuanian_phone(item.get("phone")), item.get("maps_url", "")))
+                      contact_phone(item.get("phone")), item.get("maps_url", "")))
             if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (identity, specialty)).fetchone():
                 conn.commit()
                 continue
@@ -545,7 +556,7 @@ async def run():
         failed_streak = 0
         searched = 0
         selected_specialties = specialties[:SPECIALTY_LIMIT_COUNT] if SPECIALTY_LIMIT_COUNT is not None else specialties
-        ready = ready_queries(cities, selected_specialties, len(pages), PLAN["phase_ends"] if PLAN else None)
+        ready = ready_queries(cities, selected_specialties, len(pages), PLAN["phase_ends"] if PLAN else PROFILE.get("phase_ends"))
         while not STOP.exists() and (deadline is None or time.time() < deadline):
             size = len(pages)
             if options.max_queries is not None:
