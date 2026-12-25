@@ -11,15 +11,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import importlib.util
 import ipaddress
 import json
 import re
 import sqlite3
+import time
+import zlib
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import dns.asyncresolver
+import dns.resolver
 import httpx
 from bs4 import BeautifulSoup
 
@@ -27,16 +31,20 @@ import ai_people
 from campaign_contacts import SOCIAL_HOSTS
 from people_rules import FREE_MAIL, clean_email, decision_maker, email_kind, opening_fact, specialities
 from scraper.parsers import email_from_mailto, find_emails
+from site_signals import observations, page_signals, site_signals
 
 ROOT = Path(__file__).resolve().parent
 USER_AGENT = "PublicBusinessContacts/1.0 (polite contact-page crawler)"
+PARSER = "lxml" if importlib.util.find_spec("lxml") else "html.parser"  # lxml is several times faster.
 MAX_PAGES = 6
 PAGE_CHARS = 12000
 SITE_TIMEOUT = 90
 CHAIN_LISTINGS = 4  # One website shared by this many listings is a chain, not a local owner.
 
-PEOPLE_PAGE = re.compile(r"about|team|staff|people|meet|who-we|our-story|founder|owner|director|therapists?|practitioner", re.I)
-USEFUL_PAGE = re.compile(PEOPLE_PAGE.pattern + r"|contact|service|counsell|psycholog", re.I)
+PEOPLE_PAGE = re.compile(r"about|team|staff|people|meet|who-we|our-story|founder|owner|director|therapists?|practitioner|"
+                         r"\bapie\b|apie-|komand|kolektyv|specialist|darbuotoj|vadov|administracij|istorij|gydytoj|treneri|meistr|"
+                         r"psicholog|kas-mes|kas mes|mūsų|musu-", re.I)
+USEFUL_PAGE = re.compile(PEOPLE_PAGE.pattern + r"|contact|service|counsell|psycholog|kontakt|paslaug|veikla", re.I)
 
 
 def best_email(emails, website, first="", last=""):
@@ -93,7 +101,8 @@ async def read_site(website, transport, is_public=public_host):
             host = (response.url.host or "").lower()
             if host != parsed.hostname and not await is_public(host):
                 continue
-            soup = BeautifulSoup(response.text[:1_000_000], "html.parser")
+            markup = response.text[:1_000_000]
+            soup = BeautifulSoup(markup, PARSER)
         except Exception:
             continue
         if len(visited) == 1:
@@ -113,7 +122,8 @@ async def read_site(website, transport, is_public=public_host):
         fresh = [line for line in text.splitlines() if line not in seen_lines]
         seen_lines.update(fresh)
         pages.append({"url": str(response.url), "title": title,
-                      "description": (description or {}).get("content", ""), "text": "\n".join(fresh)[:PAGE_CHARS], "people": people})
+                      "description": (description or {}).get("content", ""), "text": "\n".join(fresh)[:PAGE_CHARS], "people": people,
+                      "signals": page_signals(markup, text)})
     return pages, emails
 
 
@@ -154,7 +164,7 @@ def useful_links(soup, base):
         label = path.path + " " + link.get_text(" ", strip=True)
         if path.hostname != host or not USEFUL_PAGE.search(label) or re.search(r"\.(pdf|jpe?g|png|docx?)$", path.path, re.I):
             continue
-        kind = 0 if PEOPLE_PAGE.search(label) else 1 if "contact" in label.lower() else 2
+        kind = 0 if PEOPLE_PAGE.search(label) else 1 if re.search("contact|kontakt", label, re.I) else 2
         links.setdefault(url, (kind, len(url)))
     ordered = sorted(links, key=links.get)
     contact = [url for url in ordered if links[url][0] == 1][:1]
@@ -165,7 +175,7 @@ def useful_links(soup, base):
 
 def open_state(path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    state = sqlite3.connect(path)
+    state = sqlite3.connect(path, timeout=60)
     state.execute("PRAGMA journal_mode=WAL")
     state.execute("CREATE TABLE IF NOT EXISTS sites (website TEXT PRIMARY KEY, pages TEXT, emails TEXT)")
     ai_people.prepare(state)
@@ -202,9 +212,11 @@ def businesses(leads_db, specialties=()):
         leads.close()
 
 
-async def collect(state, rows, concurrency, limit=None):
+async def collect(state, rows, concurrency, limit=None, shard=(0, 1)):
     known = {website for website, in state.execute("SELECT website FROM sites")}
-    websites = [site for site in dict.fromkeys(row["website"] for row in rows) if site not in known][:limit]
+    websites = [site for site in dict.fromkeys(row["website"] for row in rows) if site not in known]
+    websites = websites if shard[1] == 1 else [site for site in websites if zlib.crc32(site.encode()) % shard[1] == shard[0]]
+    websites = websites[:limit]
     transport = httpx.AsyncHTTPTransport()
     pending = iter(websites)
     finished = 0
@@ -226,37 +238,84 @@ async def collect(state, rows, concurrency, limit=None):
     await transport.aclose()
 
 
-HEADERS = ("Kokybė", "Vardas", "Pavardė", "Pareigos", "El. paštas", "El. pašto tipas", "Įmonė", "Veikla (Google)",
-           "Specializacija", "Faktas laiško pradžiai", "Google įvertinimas", "Atsiliepimų", "Telefonas", "Adresas", "Svetainė",
-           "Kiti el. paštai", "Iš kur vardas", "Citata, kur rastas vardas")
+HEADERS = ("Kokybė", "Vardas", "Pavardė", "Kreipinys", "Pareigos", "El. paštas", "El. pašto tipas", "Įmonė", "Veikla", "Specializacija",
+           "Pagrindinės paslaugos", "Klientai", "Tinkamumas", "Laiško tema", "Pirmas sakinys", "Faktas apie įmonę",
+           "Kuo Partnerly padėtų", "Kaip rašyti", "Svetainės pastabos", "Svetainė sukurta su", "Yra registracija internetu",
+           "Yra parduotuvė", "Organizacija", "Facebook", "Instagram", "LinkedIn", "Google įvertinimas", "Atsiliepimų",
+           "Telefonas", "Adresas", "Svetainė", "Kiti el. paštai", "Iš kur vardas", "Citata, kur rastas vardas", "Citata, kur rastas faktas")
 KIND_LABELS = {"named": "Asmeninis", "free": "Gmail tipo", "other": "Neaišku", "shared": "Bendras", "another": "Kito žmogaus"}
+FIT_LABELS = {"high": "Didelis", "medium": "Vidutinis", "low": "Mažas"}
+ORGANISATIONS = {"sole_practitioner": "Dirba vienas", "company": "Įmonė", "public_or_charity": "Viešoji įstaiga / labdara", "unclear": ""}
+
+
+async def check_domains(state, rows, concurrency=60):
+    """Remember which domains of addresses found by `collect` can receive mail; the campaign checked its own ones."""
+    state.execute("CREATE TABLE IF NOT EXISTS domains (domain TEXT PRIMARY KEY, mail INTEGER)")
+    known = {domain for domain, in state.execute("SELECT domain FROM domains")}
+    known |= {email.rpartition("@")[2] for row in rows for email in row["emails"]}
+    sites = {row["website"] for row in rows}
+    pending = iter({email.rpartition("@")[2] for website, emails in state.execute("SELECT website, emails FROM sites")
+                    if website in sites for email in json.loads(emails)} - known)
+
+    async def worker():
+        for domain in pending:
+            mail = None
+            try:
+                answer = await dns.asyncresolver.resolve(domain, "MX", lifetime=5)
+                mail = any(str(item.exchange) != "." for item in answer)
+            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                mail = False
+            except Exception:
+                pass  # A temporary DNS problem: treat as unusable now and look again next time.
+            if mail is not None:
+                state.execute("INSERT OR REPLACE INTO domains VALUES(?,?)", (domain, mail))
+
+    await asyncio.gather(*(worker() for _ in range(concurrency)))
+    state.commit()
 
 
 def personal_rows(state, rows):
     """Best rows first: A = person found with an own mailbox, B = person found, C = no person found."""
+    state.execute("CREATE TABLE IF NOT EXISTS domains (domain TEXT PRIMARY KEY, mail INTEGER)")
+    working = {domain for domain, in state.execute("SELECT domain FROM domains WHERE mail=1")}
+    working |= {email.rpartition("@")[2] for row in rows for email in row["emails"]}
+    this_year = time.localtime().tm_year
     output = []
     for row in rows:
         site = state.execute("SELECT pages, emails FROM sites WHERE website=?", (row["website"],)).fetchone()
         pages, emails = map(json.loads, site) if site else ([], [])
-        emails = list(dict.fromkeys([*emails, *row["emails"]]))
-        person = decision_maker(row["name"], pages, emails)
+        emails = [email for email in dict.fromkeys([*emails, *row["emails"]]) if email.rpartition("@")[2] in working]
         saved = state.execute("SELECT result FROM people WHERE website=?", (row["website"],)).fetchone()
-        ai = json.loads(saved[0]) if saved else {}
-        if ai.get("first_name"):
-            person = dict(first=ai["first_name"], last=ai["last_name"], role=ai["role"],
-                          quote=ai["decision_maker_quote"], source="AI pagal svetainę")
-        email = best_email(emails, row["website"], person["first"], person["last"])
-        kind = email_kind(email, person["first"], person["last"])
+        ai = dict.fromkeys(ai_people.FIELDS, "") | (json.loads(saved[0]) if saved else {})
+        if saved:  # The model has read the whole site; its empty answer also counts.
+            person = dict(first=ai["first_name"], last=ai["last_name"], role=ai["role"], quote=ai["decision_maker_quote"],
+                          source="AI pagal svetainę" if ai["first_name"] else "")
+        else:
+            person = decision_maker(row["name"], pages, emails)
+        if ai["decision_maker_email"] in emails and email_kind(ai["decision_maker_email"]) != "shared":
+            email, kind = ai["decision_maker_email"], "named"
+        else:
+            email = best_email(emails, row["website"], person["first"], person["last"])
+            kind = email_kind(email, person["first"], person["last"])
         categories = [part for part in row["categories"].split("; ") if part]
-        focus = list(dict.fromkeys([*filter(None, [ai.get("specialisation")]), *categories[1:3], *specialities(pages)]))
+        focus = [ai["specialisation"]] if ai["specialisation"] else list(dict.fromkeys([*categories[1:3], *specialities(pages)]))
+        signals = site_signals(pages)
+        social = {name: "https://" + link for name, link in signals.get("social", {}).items()}
         grade = "C" if not person["first"] else "A" if kind in ("named", "free") else "B"
-        output.append((grade, person["first"], person["last"], person["role"], email, KIND_LABELS[kind], row["name"],
-                       categories[0] if categories else ai.get("business_type", ""), "; ".join(focus), ai.get("opening_fact") or opening_fact(pages), str(row["rating"] or ""),
-                       str(row["reviews"] or ""), row["phone"], row["address"], row["website"],
-                       "; ".join(other for other in emails if other != email)[:300], person["source"], person["quote"]))
+        fit = FIT_LABELS.get(ai["fit"], "")
+        output.append(((grade, list(FIT_LABELS.values()).index(fit) if fit else 3, row["name"].casefold()), (
+            grade, person["first"], person["last"], ai["greeting_name"] if saved else person["first"], person["role"], email,
+            KIND_LABELS[kind], row["name"], ai["business_type"] or next(iter(categories), ""), "; ".join(focus), ai["main_services"],
+            ai["customers"], fit, ai["subject"], ai["opening_line"], ai["opening_fact"] or opening_fact(pages), ai["relevant_need"],
+            ai["tone"], "; ".join(observations(signals, this_year)), signals.get("builder", ""),
+            *(("taip" if signals[key] else "nerasta") if signals else "" for key in ("booking", "shop")),
+            ORGANISATIONS.get(ai["organisation"], ""), social.get("facebook", ""), social.get("instagram", ""), social.get("linkedin", ""),
+            str(row["rating"] or ""), str(row["reviews"] or ""), row["phone"], row["address"], row["website"],
+            "; ".join(other for other in emails if other != email)[:300], person["source"], person["quote"], ai["opening_fact_quote"])))
     unique = {}
-    for item in sorted(output, key=lambda item: (item[0], item[6].casefold())):
-        unique.setdefault(item[4], item)  # One email per mailbox, even when it has several listings.
+    for _, item in sorted(output):
+        if item[5]:
+            unique.setdefault(item[5], item)  # One email per mailbox, even when it has several listings.
     return list(unique.values())
 
 
@@ -280,6 +339,7 @@ def main():
     parser.add_argument("--limit", type=int, help="Handle at most this many websites")
     parser.add_argument("--all", action="store_true", help="ai: send every collected business to the paid API")
     parser.add_argument("--concurrency", type=int, default=12)
+    parser.add_argument("--shard", default="0/1", help="collect: part/total, to read websites in several processes")
     parser.add_argument("--results-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
     options = parser.parse_args()
@@ -289,16 +349,18 @@ def main():
     state = open_state(results / "enrichment.sqlite3")
     try:
         if options.step == "collect":
-            asyncio.run(collect(state, rows, options.concurrency, options.limit))
+            asyncio.run(collect(state, rows, options.concurrency, options.limit,
+                                tuple(map(int, options.shard.split("/")))))
         elif options.step == "ai":
             chosen = ai_people.unextracted(state, rows, None if options.all else options.limit or 100)
             print(f"{len(chosen)} businesses will be sent to {ai_people.MODEL}")
             client = ai_people.connect()
-            ai_people.receive(state, client, rows)
+            ai_people.receive(state, client, rows, country=options.country)
             if chosen:
-                ai_people.submit(state, client, chosen)
-                ai_people.receive(state, client, rows)
+                ai_people.submit(state, client, chosen, options.country)
+                ai_people.receive(state, client, rows, country=options.country)
         else:
+            asyncio.run(check_domains(state, rows))
             found = personal_rows(state, rows)
             write_csv(output / "personal_leads.csv", found)
             print({grade: sum(row[0] == grade for row in found) for grade in "ABC"}, output / "personal_leads.csv")

@@ -10,6 +10,7 @@ import pytest
 import ai_people
 import enrich_leads
 from campaign_storage import init_business_contacts
+from site_signals import observations, page_signals, site_signals
 from people_rules import clean_email, decision_maker, email_kind, opening_fact, specialities
 
 
@@ -117,12 +118,12 @@ def test_collect_and_export(tmp_path, monkeypatch):
     with (tmp_path / "out.csv").open(encoding="utf-8-sig") as handle:
         saved, = csv.DictReader(handle)
     assert (saved["Kokybė"], saved["Vardas"], saved["Pareigos"], saved["El. paštas"]) == ("A", "Mary", "Founder", "mary@a.ie")
-    assert (saved["Veikla (Google)"], saved["Specializacija"], saved["Google įvertinimas"]) == ("Skin care clinic", "Facial spa", "4.9")
+    assert (saved["Veikla"], saved["Specializacija"], saved["Google įvertinimas"]) == ("Skin care clinic", "Facial spa", "4.9")
     state.close()
 
 
 def answer(**changes):
-    return dict.fromkeys(ai_people.FIELDS, "") | {"organisation": "company"} | changes
+    return dict.fromkeys(ai_people.FIELDS, "") | {"organisation": "company", "fit": "high"} | changes
 
 
 def test_ai_answers_must_be_supported_by_the_site():
@@ -132,7 +133,8 @@ def test_ai_answers_must_be_supported_by_the_site():
     assert ai_people.verified(good, "Regain", pages, ["mary@a.ie"]) == good
     invented = good | {"last_name": "Smith", "opening_fact_quote": "Best in Cork", "decision_maker_email": "m@b.ie"}
     checked = ai_people.verified(invented, "Regain", pages, ["mary@a.ie"])
-    assert checked["first_name"] == checked["opening_fact"] == checked["decision_maker_email"] == ""
+    assert checked["last_name"] == checked["opening_fact"] == checked["decision_maker_email"] == ""
+    assert ai_people.verified(good | {"first_name": "Anna"}, "Regain", pages, ["mary@a.ie"])["first_name"] == ""
 
 
 def test_ai_batch_is_sent_once_and_stored(tmp_path):
@@ -163,4 +165,38 @@ def test_ai_batch_is_sent_once_and_stored(tmp_path):
     assert json.loads(state.execute("SELECT result FROM people").fetchone()[0])["last_name"] == "Coleman"
     assert ai_people.unextracted(state, [row], 100) == []
     assert sent[0]["params"]["model"] == "claude-haiku-5-5"
+    state.close()
+
+
+def test_lithuanian_name_endings_are_accepted_but_other_people_are_not():
+    pages = [page("Studijos vadovės Linos Petraitienės komanda dirba nuo 2010 metų.")]
+    good = answer(first_name="Lina", last_name="Petraitienė", greeting_name="Lina", decision_maker_quote="vadovės Linos Petraitienės komanda",
+                  opening_fact_quote="dirba nuo 2010 metų", opening_fact="Dirba nuo 2010 m.", opening_line="Matau, kad dirbate nuo 2010 metų.")
+    assert ai_people.verified(good, "Studija", pages, [], "lithuania") == good
+    assert ai_people.verified(good, "Studija", pages, [])["first_name"] == ""  # English names do not change endings.
+    wrong = ai_people.verified(good | {"last_name": "Kazlauskienė", "opening_fact_quote": "dirba nuo 1990 metų"}, "Studija", pages, [], "lithuania")
+    assert wrong["last_name"] == wrong["opening_line"] == "" and wrong["first_name"] == "Lina"
+    pages = [page("Direktorė RIMVYDA ALIŠAUSKIENĖ")]
+    typo = answer(first_name="Rimvyda", last_name="Aliošauskienė", decision_maker_quote="Direktorė RIMVYDA ALIŠAUSKIENĖ")
+    assert ai_people.verified(typo, "Mokykla", pages, [], "lithuania")["last_name"] == "Ališauskienė"
+    assert ai_people.verified(typo | {"last_name": "Petraitė"}, "Mokykla", pages, [], "lithuania")["last_name"] == ""
+    assert "in Lithuanian, naturally" in ai_people.request_params("Studija", "", pages, [], "lithuania")["system"]
+
+
+def test_website_signals():
+    old = page_signals('<footer>© 2015-2019 Studija <a href="https://www.facebook.com/studija/">F</a></footer>', "Skambinkite")
+    assert observations(site_signals([{"url": "http://a.lt/", "signals": old}]), 2026) == [
+        "puslapis nepritaikytas telefonui", "nerasta registracijos internetu", "puslapio apačioje nurodyti 2019 metai",
+        "puslapis be saugaus ryšio (https)"]
+    assert old["social"] == {"facebook": "facebook.com/studija"}
+    new = page_signals('<meta name="viewport" content="x"><script src="/wp-content/plugins/bookly/a.js"></script>', "")
+    assert observations(site_signals([{"url": "https://a.lt/", "signals": new}]), 2026) == [] and new["builder"] == "WordPress"
+
+
+def test_addresses_on_dead_domains_are_not_used(tmp_path):
+    state = enrich_leads.open_state(tmp_path / "e.sqlite3")
+    state.execute("INSERT INTO sites VALUES('https://a.lt','[]','[\"mary@dead.lt\"]')")
+    row = dict(name="A", website="https://a.lt", address="", phone="", emails=["info@a.lt"], categories="", rating=None, reviews=None)
+    saved, = enrich_leads.personal_rows(state, [row])
+    assert saved[enrich_leads.HEADERS.index("El. paštas")] == "info@a.lt" and "dead.lt" not in " ".join(saved)
     state.close()

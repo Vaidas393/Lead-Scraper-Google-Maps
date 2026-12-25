@@ -24,9 +24,12 @@ SHARED = set("""accounts admin appointments bookings booking careers care clinic
 customerservice desk eolas email enquire enquiries enquiry events frontdesk general hello help hi hire hr info
 information inquiries inquiry jobs mail manager marketing membership office oifig orders post privacy dpo gdpr
 query queries reception reservations sales school secretary service services shop stay studio salon support team
-web webmaster welcome book connect boxoffice principal""".split())
+web webmaster welcome book connect boxoffice principal
+administracija registratura uzsakymai uzsakymas pardavimai pardavimas biuras parduotuve klientai rezervacija rezervacijos sekretore sekretoriatas
+rastine mokykla darzelis biblioteka buhalterija direktorius direktore vadovas vadybininkas prekyba servisas paslaugos labas kontaktai
+registracija priimamasis klinika salonas studija muziejus viesbutis""".split())
 FREE_MAIL = ("gmail.", "googlemail.", "hotmail.", "yahoo.", "outlook.", "live.", "icloud.", "me.com", "msn.", "eircom.net",
-             "btinternet.com", "aol.")
+             "btinternet.com", "aol.", "inbox.lt", "one.lt", "mail.ru", "takas.lt", "proton.me", "protonmail.")
 
 
 def clean_email(value):

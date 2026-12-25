@@ -103,6 +103,8 @@ python enrich_leads.py export --country ireland
 
 `python enrich_leads.py ai --country ireland --limit 100` is optional and paid: Claude Haiku reads the saved pages through the Batch API and its names, emails and facts are kept only when the site text supports them. It asks for the Anthropic API key and does not store it. Without `--all` it sends at most 100 businesses.
 
+The AI step also writes the form of address, main services, customers, an opening line, an email subject, how Partnerly could help, tone and fit; Lithuanian businesses get these in Lithuanian. `site_signals.py` adds free facts from the HTML: online booking, shop, website builder, phone layout and social profiles. "Nerasta" means not seen on the pages read, not proof that it does not exist.
+
 Maps categories and ratings are saved in `business_details` from now on; businesses found earlier get them when a later search returns them again.
 
 Before emailing, check the rules on unsolicited marketing: in the UK and Ireland individuals and sole traders are protected more strictly than companies.
