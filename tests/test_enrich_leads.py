@@ -9,9 +9,11 @@ import pytest
 
 import ai_people
 import enrich_leads
+import offers
+import people_rules
 from campaign_storage import init_business_contacts
 from site_signals import observations, page_signals, site_signals
-from people_rules import clean_email, decision_maker, email_kind, opening_fact, specialities
+from people_rules import clean_email, decision_maker, email_kind, lithuanian_person, opening_fact, specialities
 
 
 def page(text, **extra):
@@ -199,4 +201,56 @@ def test_addresses_on_dead_domains_are_not_used(tmp_path):
     row = dict(name="A", website="https://a.lt", address="", phone="", emails=["info@a.lt"], categories="", rating=None, reviews=None)
     saved, = enrich_leads.personal_rows(state, [row])
     assert saved[enrich_leads.HEADERS.index("El. paštas")] == "info@a.lt" and "dead.lt" not in " ".join(saved)
+    state.close()
+
+
+def test_offer_depends_on_the_business():
+    kind = lambda categories="", name="", terms=(): offers.business_kind(categories, name, terms)
+    assert kind("Personal trainer; Gym") == kind("Barber shop") == kind(name="Kristinos grožio salonas") == kind(terms=["masažuotojas"]) == "calendar"
+    assert kind("Gym") == kind(name="Šokių studija Ritmas") == "classes"
+    assert kind("Holiday home") == kind(name="Ežero sodyba") == "stays"
+    assert kind("Auto repair shop") == "carservice" and kind("Restaurant") == "food" and kind("Florist") == "shop"
+    assert kind("Library") == kind(name="Kauno rajono savivaldybė") == "none"
+    assert "kalendorius" in offers.OFFERS["calendar"][0]
+    assert offers.priority("calendar", False, False, "telefonas", False, "") == 1
+    assert offers.priority("calendar", False, False, "", False, "") == 4
+
+
+def test_lithuanian_wording():
+    assert [offers.vocative(name) for name in ("Tomas", "Andrius", "Eglė", "Rasa", "Vytis", "Sergejus")] == ["Tomai", "Andriau", "Egle", "Rasa", "Vyti", "Sergejau"]
+    assert [offers.reviews_phrase(n) for n in (5, 11, 21, 30)] == ["5 atsiliepimus", "11 atsiliepimų", "21 atsiliepimą", "30 atsiliepimų"]
+    assert offers.rating_line("Džesė", 4.9, 57) == "„Džesė“ „Google“ žemėlapyje turi 57 atsiliepimus, o įvertinimas – 4,9 iš 5."
+    assert offers.rating_line("Džesė", 3.9, 57) == offers.rating_line("Džesė", 5, 2) == offers.rating_line("Džesė", None, None) == ""
+    assert people_rules.is_trade("Draudimas") and people_rules.is_trade("Barbershop") and not people_rules.is_trade("Kazlauskas")
+    assert lithuanian_person("Masažistas Tomas Kazlauskas") == ("Tomas", "Kazlauskas")
+    assert lithuanian_person("Viktorija Viešbutis") is lithuanian_person("Jonas Autoservisas") is lithuanian_person("Vilniaus Rūta Baldai") is None
+
+
+def test_full_list_keeps_every_business(tmp_path):
+    leads = sqlite3.connect(tmp_path / "leads.sqlite3")
+    init_business_contacts(leads, refresh=False)
+    leads.execute("CREATE TABLE checked_business_categories (id TEXT, specialty TEXT)")
+    leads.executemany("INSERT INTO business_contacts VALUES(?,?,?,?,?,?)", [
+        ("1", "Masažistas Tomas Kazlauskas", "", "Kaunas", "+37060000000", "m1"), ("2", "Nagai Rasa", "https://www.facebook.com/nagairasa", "Utena", "", "m2"),
+        ("3", "Kirpykla", "https://k.lt", "Vilnius", "+3705", "m3"), ("4", "Miesto biblioteka", "", "Utena", "+3706", "m4"),
+        *((f"c{i}", "Tinklas", "https://t.lt", "", "+370", "") for i in range(4))])
+    leads.executemany("INSERT INTO business_emails VALUES(?,?)", [("3", "info@k.lt"), ("c1", "info@t.lt"), ("c2", "info@t.lt")])
+    leads.execute("INSERT INTO business_details VALUES('1','Massage therapist',4.9,57)")
+    leads.commit()
+    leads.close()
+    state = enrich_leads.open_state(tmp_path / "e.sqlite3")
+    rows = [dict(zip(enrich_leads.FULL_HEADERS, row)) for row in enrich_leads.full_rows(state, enrich_leads.everyone(tmp_path / "leads.sqlite3"))]
+    assert len(rows) == 8 and all(len(row) == len(enrich_leads.FULL_HEADERS) for row in rows)
+    first = rows[0]
+    assert (first["Eiliškumas"], first["Vardas"], first["Kreipinys"], first["Svetainės būklė"], first["Kaip susisiekti"]) == (
+        "1", "Tomas", "Tomai", "Nėra svetainės", "telefonas")
+    assert first["Ką siūlyti"].startswith("Registracijos kalendorius") and "57 atsiliepimus" in first["Pirmas sakinys"]
+    by_name = {row["Pavadinimas"]: row for row in rows}
+    assert (by_name["Nagai Rasa"]["Facebook"], by_name["Nagai Rasa"]["Svetainės būklė"]) == ("https://www.facebook.com/nagairasa", "Tik socialinis profilis")
+    assert by_name["Miesto biblioteka"]["Eiliškumas"] == by_name["Tinklas"]["Eiliškumas"] == "4"
+    assert enrich_leads.FULL_HEADERS[:7] == ("Pavadinimas", "El. paštas", "Telefonas", "Svetainės būklė", "Svetainė arba profilis",
+                                             "Adresas", "Google Maps")
+    assert len(set(enrich_leads.FULL_HEADERS)) == len(enrich_leads.FULL_HEADERS)
+    assert (by_name["Kirpykla"]["El. paštas"], by_name["Kirpykla"]["Svetainė arba profilis"]) == ("info@k.lt", "https://k.lt")
+    assert [row["Pasikartojantis el. paštas"] for row in rows].count("taip") == 1
     state.close()

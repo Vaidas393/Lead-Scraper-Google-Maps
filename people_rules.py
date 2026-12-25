@@ -181,6 +181,29 @@ def candidates(business, pages):
                     yield strength, match["first"], match["last"], clean_role(role), line[max(0, match.start() - 40):match.end() + 80]
 
 
+LT_WORD = r"[A-ZĄČĘĖĮŠŲŪŽ][a-ząčęėįšųūž]+"
+LT_SURNAME = re.compile(r"(?:as|is|ys|us|ienė|iene|aitė|aite|ytė|yte|utė|ute|ūtė|ova|eva|ska|skaja)$")
+LT_TRADES = frozenset(fold(word) for term in json.loads((Path(__file__).resolve().parent / "specialties.json")
+                      .read_text(encoding="utf-8-sig"))["specialties"] for word in term.split())
+
+
+LT_TRADE_STEMS = frozenset(word[:5] for word in LT_TRADES | {"baldai", "viesbutis", "barbershop", "beauty", "nails", "dental"} if len(word) >= 5)
+
+
+def is_trade(word):
+    """'Rasa Draudimas' and 'Ali Barbershop' are businesses, not people."""
+    return any(part[:5] in LT_TRADE_STEMS or part in LT_TRADES | NOT_SURNAMES | TRADE_WORDS for part in fold(word).split())
+
+
+def lithuanian_person(business):
+    """'Laura Žvirgždė Photography' or 'Masažistas Tomas Kazlauskas': a known first name with a surname ending."""
+    for match in re.finditer(rf"(?=\b({LT_WORD}) ({LT_WORD}(?:-{LT_WORD})?)\b)", business):
+        first, last = match.groups()
+        if fold(first) in FIRST_NAMES and LT_SURNAME.search(last) and fold(last) not in LT_TRADES | NOT_SURNAMES | FIRST_NAMES:
+            return first, last
+    return None
+
+
 def person_in_business_name(business):
     """'Fiona Daly Counsellor' and 'My Psychology | Dr Patricia Barber' name their owner."""
     for part in re.split(r" [|/–-] | by |[|/(,]", business):

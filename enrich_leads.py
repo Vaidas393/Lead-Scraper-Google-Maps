@@ -4,6 +4,7 @@ Restartable steps, free except `ai`, and safe to run while the Maps campaign is 
   collect  read the public about/team/contact pages of every business with an email
   ai       optional and paid: let Claude Haiku read saved pages, 100 businesses unless --limit or --all is given
   export   apply the rules in people_rules.py and write leads/<country>/personal_leads.csv
+  full     write every business, with or without a website, to all_businesses.csv and categories/ with a suitable Partnerly offer
 Only addresses published on the business's own pages are used; none are guessed.
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ import re
 import sqlite3
 import time
 import zlib
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
@@ -29,7 +31,8 @@ from bs4 import BeautifulSoup
 
 import ai_people
 from campaign_contacts import SOCIAL_HOSTS
-from people_rules import FREE_MAIL, clean_email, decision_maker, email_kind, opening_fact, specialities
+from offers import DIRECTORIES, OFFERS, business_kind, priority, rating_line, vocative
+from people_rules import FREE_MAIL, clean_email, decision_maker, email_kind, is_trade, lithuanian_person, opening_fact, specialities
 from scraper.parsers import email_from_mailto, find_emails
 from site_signals import observations, page_signals, site_signals
 
@@ -248,6 +251,9 @@ FIT_LABELS = {"high": "Didelis", "medium": "Vidutinis", "low": "Mažas"}
 ORGANISATIONS = {"sole_practitioner": "Dirba vienas", "company": "Įmonė", "public_or_charity": "Viešoji įstaiga / labdara", "unclear": ""}
 
 
+PLACEHOLDERS = {"mysite.com", "example.com", "domain.com", "yourdomain.com", "email.com", "company.com", "wixpress.com", "sentry.io"}  # Template text.
+
+
 async def check_domains(state, rows, concurrency=60):
     """Remember which domains of addresses found by `collect` can receive mail; the campaign checked its own ones."""
     state.execute("CREATE TABLE IF NOT EXISTS domains (domain TEXT PRIMARY KEY, mail INTEGER)")
@@ -274,44 +280,51 @@ async def check_domains(state, rows, concurrency=60):
     state.commit()
 
 
+def describe(state, row, working, this_year):
+    """Return a sort key and one row in HEADERS order."""
+    site = state.execute("SELECT pages, emails FROM sites WHERE website=?", (row["website"],)).fetchone()
+    pages, emails = map(json.loads, site) if site else ([], [])
+    emails = [email for email in dict.fromkeys([*emails, *row["emails"]]) if email.rpartition("@")[2] in working - PLACEHOLDERS]
+    saved = state.execute("SELECT result FROM people WHERE website=?", (row["website"],)).fetchone()
+    ai = dict.fromkeys(ai_people.FIELDS, "") | (json.loads(saved[0]) if saved else {})
+    if saved:  # The model has read the whole site; its empty answer also counts.
+        person = dict(first=ai["first_name"], last=ai["last_name"], role=ai["role"], quote=ai["decision_maker_quote"],
+                      source="AI pagal svetainę" if ai["first_name"] else "")
+    else:
+        person = decision_maker(row["name"], pages, emails)
+    if ai["decision_maker_email"] in emails and email_kind(ai["decision_maker_email"]) != "shared":
+        email, kind = ai["decision_maker_email"], "named"
+    else:
+        email = best_email(emails, row["website"], person["first"], person["last"])
+        kind = email_kind(email, person["first"], person["last"])
+    categories = [part for part in row["categories"].split("; ") if part]
+    focus = [ai["specialisation"]] if ai["specialisation"] else list(dict.fromkeys([*categories[1:3], *specialities(pages)]))
+    signals = site_signals(pages)
+    social = {name: "https://" + link for name, link in signals.get("social", {}).items()}
+    grade = "C" if not person["first"] else "A" if kind in ("named", "free") else "B"
+    fit = FIT_LABELS.get(ai["fit"], "")
+    return ((grade, list(FIT_LABELS.values()).index(fit) if fit else 3, row["name"].casefold()), (
+        grade, person["first"], person["last"], ai["greeting_name"] if saved else person["first"], person["role"], email,
+        KIND_LABELS[kind], row["name"], ai["business_type"] or next(iter(categories), ""), "; ".join(focus), ai["main_services"],
+        ai["customers"], fit, ai["subject"], ai["opening_line"], ai["opening_fact"] or opening_fact(pages), ai["relevant_need"],
+        ai["tone"], "; ".join(observations(signals, this_year)), signals.get("builder", ""),
+        *(("taip" if signals[key] else "nerasta") if signals else "" for key in ("booking", "shop")),
+        ORGANISATIONS.get(ai["organisation"], ""), social.get("facebook", ""), social.get("instagram", ""), social.get("linkedin", ""),
+        str(row["rating"] or ""), str(row["reviews"] or ""), row["phone"], row["address"], row["website"],
+        "; ".join(other for other in emails if other != email), person["source"], person["quote"], ai["opening_fact_quote"]))
+
+
+def working_domains(state, rows):
+    state.execute("CREATE TABLE IF NOT EXISTS domains (domain TEXT PRIMARY KEY, mail INTEGER)")
+    return {domain for domain, in state.execute("SELECT domain FROM domains WHERE mail=1")} | {
+        email.rpartition("@")[2] for row in rows for email in row["emails"]}
+
+
 def personal_rows(state, rows):
     """Best rows first: A = person found with an own mailbox, B = person found, C = no person found."""
-    state.execute("CREATE TABLE IF NOT EXISTS domains (domain TEXT PRIMARY KEY, mail INTEGER)")
-    working = {domain for domain, in state.execute("SELECT domain FROM domains WHERE mail=1")}
-    working |= {email.rpartition("@")[2] for row in rows for email in row["emails"]}
+    working = working_domains(state, rows)
     this_year = time.localtime().tm_year
-    output = []
-    for row in rows:
-        site = state.execute("SELECT pages, emails FROM sites WHERE website=?", (row["website"],)).fetchone()
-        pages, emails = map(json.loads, site) if site else ([], [])
-        emails = [email for email in dict.fromkeys([*emails, *row["emails"]]) if email.rpartition("@")[2] in working]
-        saved = state.execute("SELECT result FROM people WHERE website=?", (row["website"],)).fetchone()
-        ai = dict.fromkeys(ai_people.FIELDS, "") | (json.loads(saved[0]) if saved else {})
-        if saved:  # The model has read the whole site; its empty answer also counts.
-            person = dict(first=ai["first_name"], last=ai["last_name"], role=ai["role"], quote=ai["decision_maker_quote"],
-                          source="AI pagal svetainę" if ai["first_name"] else "")
-        else:
-            person = decision_maker(row["name"], pages, emails)
-        if ai["decision_maker_email"] in emails and email_kind(ai["decision_maker_email"]) != "shared":
-            email, kind = ai["decision_maker_email"], "named"
-        else:
-            email = best_email(emails, row["website"], person["first"], person["last"])
-            kind = email_kind(email, person["first"], person["last"])
-        categories = [part for part in row["categories"].split("; ") if part]
-        focus = [ai["specialisation"]] if ai["specialisation"] else list(dict.fromkeys([*categories[1:3], *specialities(pages)]))
-        signals = site_signals(pages)
-        social = {name: "https://" + link for name, link in signals.get("social", {}).items()}
-        grade = "C" if not person["first"] else "A" if kind in ("named", "free") else "B"
-        fit = FIT_LABELS.get(ai["fit"], "")
-        output.append(((grade, list(FIT_LABELS.values()).index(fit) if fit else 3, row["name"].casefold()), (
-            grade, person["first"], person["last"], ai["greeting_name"] if saved else person["first"], person["role"], email,
-            KIND_LABELS[kind], row["name"], ai["business_type"] or next(iter(categories), ""), "; ".join(focus), ai["main_services"],
-            ai["customers"], fit, ai["subject"], ai["opening_line"], ai["opening_fact"] or opening_fact(pages), ai["relevant_need"],
-            ai["tone"], "; ".join(observations(signals, this_year)), signals.get("builder", ""),
-            *(("taip" if signals[key] else "nerasta") if signals else "" for key in ("booking", "shop")),
-            ORGANISATIONS.get(ai["organisation"], ""), social.get("facebook", ""), social.get("instagram", ""), social.get("linkedin", ""),
-            str(row["rating"] or ""), str(row["reviews"] or ""), row["phone"], row["address"], row["website"],
-            "; ".join(other for other in emails if other != email)[:300], person["source"], person["quote"], ai["opening_fact_quote"])))
+    output = [describe(state, row, working, this_year) for row in rows]
     unique = {}
     for _, item in sorted(output):
         if item[5]:
@@ -319,12 +332,110 @@ def personal_rows(state, rows):
     return list(unique.values())
 
 
-def write_csv(path, rows):
+# The first seven columns are those of the earlier all_businesses.csv, in the same order.
+OLD_HEADERS = ("Pavadinimas", "El. paštas", "Telefonas", "Svetainės būklė", "Svetainė arba profilis", "Adresas", "Google Maps")
+MOVED = {"Įmonė": "Pavadinimas", "Svetainė": "Svetainė arba profilis"}
+NEW_HEADERS = ("Eiliškumas", "Kaip susisiekti", "Ką siūlyti", *(name for name in HEADERS if MOVED.get(name, name) not in OLD_HEADERS),
+               "Paieškos, kur rasta", "Pasikartojantis el. paštas")
+FULL_HEADERS = OLD_HEADERS + NEW_HEADERS
+
+
+def everyone(leads_db):
+    """Every collected business, with or without a website or an email."""
+    leads = sqlite3.connect(f"file:{leads_db.as_posix()}?mode=ro", uri=True)
+    try:
+        emails, terms, details = {}, {}, {}
+        for identity, email in leads.execute("SELECT id, email FROM business_emails ORDER BY id, email"):
+            if (email := clean_email(email)) and email not in emails.setdefault(identity, []):
+                emails[identity].append(email)
+        for identity, term in leads.execute("SELECT id, specialty FROM checked_business_categories ORDER BY id, specialty"):
+            terms.setdefault(identity, []).append(term)
+        if leads.execute("SELECT 1 FROM sqlite_master WHERE name='business_details'").fetchone():
+            details = {row[0]: row[1:] for row in leads.execute("SELECT id, categories, rating, reviews FROM business_details")}
+        rows = []
+        for identity, name, website, address, phone, maps_url in leads.execute(
+                "SELECT id, name, website, address, phone, maps_url FROM business_contacts ORDER BY id"):
+            categories, rating, reviews = details.get(identity, ("", None, None))
+            rows.append(dict(id=identity, name=name, website=website, address=address, phone=phone, maps_url=maps_url, terms=terms.get(identity, []),
+                             emails=emails.get(identity, []), categories=categories, rating=rating, reviews=reviews))
+        return rows
+    finally:
+        leads.close()
+
+
+def full_rows(state, rows):
+    """One row for every business, the most promising Partnerly customers first."""
+    working, this_year = working_domains(state, rows), time.localtime().tm_year
+    listings = Counter(row["website"] for row in rows if row["website"])
+    at = {name: index for index, name in enumerate(HEADERS)}
+    output = []
+    for row in rows:
+        host = (urlparse(row["website"]).hostname or "").lower().removeprefix("www.")
+        social = any(host == item or host.endswith("." + item) for item in SOCIAL_HOSTS)
+        directory = any(host == item or host.endswith("." + item) for item in DIRECTORIES)
+        own_site = bool(host) and not social and not directory
+        chain = own_site and listings[row["website"]] >= CHAIN_LISTINGS
+        # A page in a directory describes the directory, not this business.
+        item = list(describe(state, row if own_site and not chain else row | {"website": ""}, working, this_year)[1])
+        item[at["Svetainė"]] = row["website"]
+        site = state.execute("SELECT pages FROM sites WHERE website=?", (row["website"],)).fetchone() if own_site else None
+        status = ("Tinklas" if chain else "Yra svetainė" if own_site and (not site or site[0] != "[]") else "Svetainė neatsidarė tikrinant" if own_site
+                  else "Tik socialinis profilis" if social else "Tik katalogo puslapis" if directory else "Nėra svetainės")
+        if social:
+            network = {"facebook.com": "Facebook", "fb.com": "Facebook", "instagram.com": "Instagram", "linkedin.com": "LinkedIn"}
+            column = next((label for domain, label in network.items() if host.endswith(domain)), None)
+            if column:
+                item[at[column]] = row["website"]
+        if item[at["Iš kur vardas"]] == "Įmonės pavadinimas" and is_trade(item[at["Pavardė"]]):
+            for name in ("Vardas", "Pavardė", "Kreipinys", "Pareigos", "Iš kur vardas", "Citata, kur rastas vardas"):
+                item[at[name]] = ""
+        if not item[at["Vardas"]] and (named := lithuanian_person(row["name"])):
+            item[at["Vardas"]], item[at["Pavardė"]] = named
+            item[at["Iš kur vardas"]], item[at["Citata, kur rastas vardas"]] = "Įmonės pavadinimas", row["name"]
+        item[at["Kreipinys"]] = vocative(item[at["Vardas"]])  # One rule for all; the model sometimes leaves 'Deimantė' unchanged.
+        kind = business_kind(row["categories"], f"{row['name']} {item[at['Veikla']]}" if item[at["Tinkamumas"]] else row["name"], row["terms"])
+        booking = item[at["Yra registracija internetu"]] == "taip" or directory and re.search("treatwell|booksy|fresha|watalook|manodaktaras|booking", host)
+        offer, benefit = OFFERS[kind]
+        if booking and kind in ("calendar", "classes", "stays", "rental", "carservice"):
+            offer = "Registraciją jau turi: siūlyti viską vienoje vietoje"
+        elif not booking or not own_site:
+            item[at["Kuo Partnerly padėtų"]] = item[at["Kuo Partnerly padėtų"]] or benefit
+        item[at["Pirmas sakinys"]] = item[at["Pirmas sakinys"]] or rating_line(row["name"], row["rating"], row["reviews"])
+        email, facebook = item[at["El. paštas"]], item[at["Facebook"]] or item[at["Instagram"]]
+        contact = " / ".join(filter(None, ("el. paštas" if email else "", "telefonas" if row["phone"] else "", "Facebook / Instagram" if facebook else "")))
+        fit = {label: key for key, label in FIT_LABELS.items()}.get(item[at["Tinkamumas"]], "")
+        rank = priority(kind, own_site, bool(booking), contact, chain, fit)
+        output.append(((rank, -(row["reviews"] or 0), row["name"].casefold(), row["id"]),
+                       {MOVED.get(name, name): value for name, value in zip(HEADERS, item)} | {
+                           "Eiliškumas": str(rank), "Kaip susisiekti": contact or "nerasta", "Svetainės būklė": status, "Ką siūlyti": offer,
+                           "Paieškos, kur rasta": "; ".join(row["terms"]), "Pasikartojantis el. paštas": "", "Google Maps": row["maps_url"]}))
+    output.sort(key=lambda pair: pair[0])
+    seen = set()
+    for _, item in output:
+        if item["El. paštas"] and item["El. paštas"] in seen:
+            item["Pasikartojantis el. paštas"] = "taip"
+        seen.add(item["El. paštas"])
+    return [[item[name] for name in FULL_HEADERS] for _, item in output]
+
+
+def write_full(folder, rows):
+    """The whole list and, as before, one file for each search term."""
+    write_csv(folder / "all_businesses.csv", rows, FULL_HEADERS)
+    terms = {}
+    at = FULL_HEADERS.index("Paieškos, kur rasta")
+    for row in rows:
+        for term in filter(None, row[at].split("; ")):
+            terms.setdefault(term, []).append(row)
+    for term, found in terms.items():
+        write_csv(folder / "categories" / f"{re.sub(r'[^\w -]', '-', term)}.csv", found, FULL_HEADERS)
+
+
+def write_csv(path, rows, headers=HEADERS):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".csv.tmp")
     with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(HEADERS)
+        writer.writerow(headers)
         # Website text is untrusted: keep spreadsheet programs from running it as a formula.
         writer.writerows([["'" + cell if cell.startswith(("=", "+", "-", "@")) and not re.fullmatch(r"\+\d+", cell) else cell
                            for cell in row] for row in rows])
@@ -333,7 +444,7 @@ def write_csv(path, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=("collect", "ai", "export"))
+    parser.add_argument("step", choices=("collect", "ai", "export", "full"))
     parser.add_argument("--country", choices=("lithuania", "scotland", "ireland"), required=True)
     parser.add_argument("--specialty", action="append", default=[], help="Only this search term; repeat to select several")
     parser.add_argument("--limit", type=int, help="Handle at most this many websites")
@@ -359,6 +470,12 @@ def main():
             if chosen:
                 ai_people.submit(state, client, chosen, options.country)
                 ai_people.receive(state, client, rows, country=options.country)
+        elif options.step == "full":
+            rows = everyone(results / "leads.sqlite3")
+            asyncio.run(check_domains(state, rows))
+            found = full_rows(state, rows)
+            write_full(output, found)
+            print(len(found), "businesses", dict(sorted(Counter(row[FULL_HEADERS.index("Eiliškumas")] for row in found).items())), output / "all_businesses.csv")
         else:
             asyncio.run(check_domains(state, rows))
             found = personal_rows(state, rows)

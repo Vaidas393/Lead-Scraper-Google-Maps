@@ -105,6 +105,8 @@ python enrich_leads.py export --country ireland
 
 The AI step also writes the form of address, main services, customers, an opening line, an email subject, how Partnerly could help, tone and fit; Lithuanian businesses get these in Lithuanian. `site_signals.py` adds free facts from the HTML: online booking, shop, website builder, phone layout and social profiles. "Nerasta" means not seen on the pages read, not proof that it does not exist.
 
+`python enrich_leads.py full --country lithuania` writes every collected business, with or without a website or email, to `all_businesses.csv` and one file per search term. The first seven columns are the earlier ones; `offers.py` adds what Partnerly could offer that type of business (a booking calendar first for trainers, salons, clinics and garages) and an order from 1 (contact first) to 4 (not a customer).
+
 Maps categories and ratings are saved in `business_details` from now on; businesses found earlier get them when a later search returns them again.
 
 Before emailing, check the rules on unsolicited marketing: in the UK and Ireland individuals and sole traders are protected more strictly than companies.
