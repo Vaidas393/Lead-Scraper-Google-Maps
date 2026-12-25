@@ -17,3 +17,5 @@ httpx>=0.28
 beautifulsoup4>=4.13
 dnspython>=2.7
 
+# Optional paid step: enrich_leads.py ai (Claude Haiku).
+anthropic>=2.25,<3

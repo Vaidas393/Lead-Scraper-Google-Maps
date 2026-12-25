@@ -39,6 +39,8 @@ async def test_lithuania_campaign_exports_contacts_for_both_kinds_of_listing(tmp
     listing[11] = "Without a site"
     listing[18] = "Business address"
     listing[178] = [["(0-675) 99093"]]
+    listing[13] = ["Psychologist", "Child psychologist"]
+    listing[4] = [None, None, 4.7, 31]
     with_site = listing.copy()
     with_site[7] = ["https://business.test"]
     with_site[10] = "0x12:0x35"
@@ -72,6 +74,9 @@ async def test_lithuania_campaign_exports_contacts_for_both_kinds_of_listing(tmp
         state["campaign_lock"].close()
 
     out = tmp_path / "leads" / "lithuania"
+    details = sqlite3.connect(repo / "results" / "leads.sqlite3").execute(
+        "SELECT categories, rating, reviews FROM business_details").fetchall()
+    assert set(details) == {("Psychologist; Child psychologist", 4.7, 31)}
     businesses = {row[0]: row for row in read(out / "all_businesses.csv")[1:]}
     assert businesses["Without a site"][1:5] == ["", "+37067599093", "Nenurodyta Google Maps", ""]
     assert businesses["With a site"][1:5] == ["contact@business.test", "+37061234567", "Nurodyta", "https://business.test"]

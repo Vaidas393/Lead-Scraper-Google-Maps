@@ -23,7 +23,7 @@ import time
 from contextlib import suppress
 from email.utils import parseaddr
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import dns.resolver
@@ -169,7 +169,7 @@ def website_client():
 
 
 def safe_candidates(raw: str):
-    raw = html.unescape(raw).replace("mailto:", " ")
+    raw = unquote(html.unescape(raw)).replace("mailto:", " ")
     for candidate in re.findall(r"(?i)(?<![\w.+-])[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", raw):
         candidate = candidate.strip(".,;:!?()[]{}<>\"'").lower()
         _, addr = parseaddr(candidate)
@@ -223,6 +223,10 @@ def records_from_state(state, *, include_contacts=False):
                         if (phone := contact_phone(value))
                     ), "")
                     item["maps_url"] = maps_contact_url(node[10])
+                    categories = node[13] if isinstance(node[13], list) else []
+                    item["categories"] = "; ".join(value for value in categories if isinstance(value, str))
+                    score = [value for value in node[4] if type(value) in (int, float)] if isinstance(node[4], list) else []
+                    item["rating"], item["reviews"] = score[:2] if len(score) >= 2 else (None, None)
                 found.setdefault(business_id(item), item)
             return
         for child in node:
@@ -507,6 +511,9 @@ async def process_query(page, place, city, specialty, count_businesses, release_
                         address=excluded.address, phone=COALESCE(NULLIF(excluded.phone,''), business_contacts.phone)
                 """, (identity, item["name"], item["website"], item.get("address", ""),
                       contact_phone(item.get("phone")), item.get("maps_url", "")))
+                if item.get("categories"):
+                    conn.execute("INSERT OR REPLACE INTO business_details(id,categories,rating,reviews) VALUES(?,?,?,?)",
+                                 (identity, item["categories"], item.get("rating"), item.get("reviews")))
             if conn.execute("SELECT 1 FROM checked_business_categories WHERE id=? AND specialty=?", (identity, specialty)).fetchone():
                 conn.commit()
                 continue

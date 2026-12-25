@@ -63,6 +63,9 @@ def init_business_contacts(conn, *, refresh):
         conn.execute("""CREATE TABLE IF NOT EXISTS business_emails (
             id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id, email)
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS business_details (
+            id TEXT PRIMARY KEY, categories TEXT NOT NULL, rating REAL, reviews INTEGER
+        )""")
         conn.execute("CREATE INDEX IF NOT EXISTS business_emails_email ON business_emails(email)")
         if refresh and conn.execute("PRAGMA user_version").fetchone()[0] == 0:
             conn.execute("UPDATE queries SET done = 0")

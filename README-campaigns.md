@@ -89,3 +89,20 @@ Single-place Maps responses are valid results, including a listing without a web
 The active plan now covers 320 towns and the same 148 consolidated specialties: 47,360 total queries. The original 160-town schedule remains an unchanged prefix, followed by two additional 80-town phases. Existing completed queries and contacts are preserved. All 32 council areas remain represented.
 
 The existing VPS campaign deadline was explicitly extended from October 27 to November 27, 2026, at the same UTC time. The database deadline remains authoritative and survives restarts. New campaigns using this profile default to 61 elapsed days. The earlier 30-day/160-town sections describe the original configuration. Completion before the deadline depends on observed throughput; the deadline is a stop boundary, not a guarantee of exhaustive coverage.
+
+## Personal lead lists
+
+`enrich_leads.py` finds the person behind each business with an email. It reads the campaign database without changing it and can be stopped and restarted.
+
+```text
+python enrich_leads.py collect --country ireland
+python enrich_leads.py export --country ireland
+```
+
+`collect` saves the public about/team/contact pages of each business website, respecting robots.txt. `export` writes `../leads/ireland/personal_leads.csv`: name, role, best public email, Google category, speciality, a sentence from the site and the quote the name came from. Quality A is a named person with their own mailbox, B a named person with a shared mailbox, C no clear person. Email addresses are never guessed. Names come from strict text rules in `people_rules.py`; expect a few wrong ones, so check the quote before writing.
+
+`python enrich_leads.py ai --country ireland --limit 100` is optional and paid: Claude Haiku reads the saved pages through the Batch API and its names, emails and facts are kept only when the site text supports them. It asks for the Anthropic API key and does not store it. Without `--all` it sends at most 100 businesses.
+
+Maps categories and ratings are saved in `business_details` from now on; businesses found earlier get them when a later search returns them again.
+
+Before emailing, check the rules on unsolicited marketing: in the UK and Ireland individuals and sole traders are protected more strictly than companies.
